@@ -1,0 +1,742 @@
+/// Zero-allocation ECMA-119 Directory Records (`DirRecordView`), multi-sector directory
+/// iteration (`DirEntryIter`), multi-extent file streams (`MultiExtentIter`), and Type L /
+/// Type M Path Table iteration (`PathTableEntryView`, `PathTableIter`).
+namespace iso9660
+
+/// Directory record `file_flags` bit 0: Hidden / Existence flag.
+pub const FLAG_HIDDEN: u8 = 0x01u8
+/// Directory record `file_flags` bit 1: Entry is a directory.
+pub const FLAG_DIRECTORY: u8 = 0x02u8
+/// Directory record `file_flags` bit 2: Entry is an Associated File.
+pub const FLAG_ASSOCIATED: u8 = 0x04u8
+/// Directory record `file_flags` bit 3: Extended Attribute Record specifies record format.
+pub const FLAG_RECORD: u8 = 0x08u8
+/// Directory record `file_flags` bit 4: Owner/group permissions in Extended Attribute Record.
+pub const FLAG_PROTECTION: u8 = 0x10u8
+/// Directory record `file_flags` bit 7: Non-final extent of a multi-extent file.
+pub const FLAG_MULTI_EXTENT: u8 = 0x80u8
+
+/// Name namespace mode for lookup and matching operations.
+@derive(Copy, Eq, Show)
+pub enum NameMode {
+    /// Standard ECMA-119 Primary Volume Descriptor identifiers.
+    Iso9660
+    /// Microsoft Joliet Supplementary Volume Descriptor (UTF-16BE) identifiers.
+    Joliet
+    /// IEEE P1282 Rock Ridge `NM` alternate POSIX identifiers (falling back to ISO 9660).
+    RockRidge
+}
+
+/// Options controlling path resolution and entry name matching (avoids multi-bool flags).
+@derive(Copy, Eq, Show)
+pub struct LookupOptions {
+    pub mode: NameMode
+    pub case_insensitive: bool
+}
+
+/// Case-insensitive ISO 9660 Primary Volume lookup options.
+pub fn LookupOptions.iso9660() -> LookupOptions {
+    LookupOptions { mode: .Iso9660, case_insensitive: true }
+}
+
+/// Joliet Supplementary Volume lookup options (case-insensitive by default).
+pub fn LookupOptions.joliet(case_insensitive: bool) -> LookupOptions {
+    LookupOptions { mode: .Joliet, case_insensitive: case_insensitive }
+}
+
+/// Rock Ridge POSIX lookup options (case-sensitive by default when `false`).
+pub fn LookupOptions.rockridge(case_insensitive: bool) -> LookupOptions {
+    LookupOptions { mode: .RockRidge, case_insensitive: case_insensitive }
+}
+
+/// Zero-allocation normalized ISO 9660 entry name view.
+@derive(Copy)
+pub enum DirNameView {
+    /// Current directory entry (`.` — raw byte `0x00`).
+    Dot
+    /// Parent directory entry (`..` — raw byte `0x01`).
+    DotDot
+    /// Regular directory or file identifier slice (with `;version` and trailing `.` stripped for files).
+    Name { pub bytes: [u8] }
+}
+
+/// Byte length of this normalized name (`1` for `.`, `2` for `..`, or `bytes.len()`).
+@inline(always)
+pub fn DirNameView.len(nv: DirNameView) -> u64 {
+    match nv {
+        .Dot => 1u64,
+        .DotDot => 2u64,
+        .Name { bytes } => bytes.len(),
+    }
+}
+
+/// Zero-allocation exact byte equality against `other`.
+pub fn DirNameView.eq_bytes(nv: DirNameView, other: [u8]) -> bool {
+    match nv {
+        .Dot => other.len() == 1u64 && other[0u64] == 0x2Eu8,
+        .DotDot => other.len() == 2u64 && other[0u64] == 0x2Eu8 && other[1u64] == 0x2Eu8,
+        .Name { bytes } => slice_eq(bytes, other),
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive equality against `other`.
+pub fn DirNameView.eq_ascii_ignore_case(nv: DirNameView, other: [u8]) -> bool {
+    match nv {
+        .Dot => other.len() == 1u64 && other[0u64] == 0x2Eu8,
+        .DotDot => other.len() == 2u64 && other[0u64] == 0x2Eu8 && other[1u64] == 0x2Eu8,
+        .Name { bytes } => slice_eq_ascii_ignore_case(bytes, other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory Record View (Zero-Alloc, Copy)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view of a single ECMA-119 Directory Record (34..255 bytes).
+@derive(Copy)
+pub struct DirRecordView {
+    /// Total length of the directory record in bytes (`>= 34`).
+    pub record_len: u8
+    /// Extended Attribute Record length in logical blocks.
+    pub ext_attr_len: u8
+    /// Location of extent (Logical Block Address).
+    pub extent_lba: u32
+    /// Data length in bytes for this extent.
+    pub data_len: u32
+    /// 7-byte binary recording date and time.
+    pub recording_time: RecordingDateTime
+    /// File flags bitmask (`FLAG_*`).
+    pub file_flags: u8
+    /// File unit size for interleaved files (0 if non-interleaved).
+    pub file_unit_size: u8
+    /// Interleave gap size (0 if non-interleaved).
+    pub interleave_gap: u8
+    /// Volume sequence number.
+    pub vol_seq: u16
+    /// Raw file identifier slice directly inside the source ISO image.
+    pub raw_identifier: [u8]
+    /// Raw System Use Area slice (Rock Ridge / SUSP payload) directly inside the ISO image.
+    pub system_use: [u8]
+    /// Byte offset of this record within its parent directory extent (`0` for PVD root record).
+    pub dir_offset: u64
+}
+
+/// Parse a single Directory Record starting at `buf[off..]` with maximum allowed length `max_len`.
+pub fn DirRecordView.parse_bounded(
+    buf: [u8],
+    off: u64,
+    max_len: u64,
+    dir_offset: u64,
+    strict_both_endian: bool,
+) -> DirRecordView fails { IsoError } {
+    if off >= buf.len() {
+        fail .Truncated { needed: off + 1u64, available: buf.len() }
+    }
+    let avail: u64 = buf.len() - off
+    let limit: u64 = if max_len < avail { max_len } else { avail }
+    let rec_len_u8: u8 = buf[off]
+    let rec_len: u64 = rec_len_u8.to_u64()
+    if rec_len < MIN_DIR_RECORD_LEN || rec_len > limit {
+        fail .InvalidDirRecordLength { length: rec_len_u8, offset: off }
+    }
+
+    let ext_attr_len: u8 = buf[off + 1u64]
+    let extent_lba: u32 = read_u32_lsb_msb(buf, off + 2u64, strict_both_endian)?
+    let data_len: u32 = read_u32_lsb_msb(buf, off + 10u64, strict_both_endian)?
+    let rec_time: RecordingDateTime = RecordingDateTime.parse(buf, off + 18u64)?
+    let file_flags: u8 = buf[off + 25u64]
+    let file_unit_size: u8 = buf[off + 26u64]
+    let interleave_gap: u8 = buf[off + 27u64]
+    let vol_seq: u16 = read_u16_lsb_msb(buf, off + 28u64, strict_both_endian)?
+    let id_len_u8: u8 = buf[off + 32u64]
+    let id_len: u64 = id_len_u8.to_u64()
+
+    if id_len == 0u64 || 33u64 + id_len > rec_len {
+        fail .InvalidIdentifierLength { id_len: id_len_u8, record_len: rec_len_u8 }
+    }
+
+    let id_start: u64 = off + 33u64
+    let id_end: u64 = id_start + id_len
+    // ECMA-119 §9.1.12: padding byte present iff File Identifier length is even.
+    let pad: u64 = if (id_len & 1u64) == 0u64 { 1u64 } else { 0u64 }
+    let su_rel: u64 = 33u64 + id_len + pad
+    let su_slice: [u8] = if su_rel <= rec_len {
+        buf[off + su_rel..off + rec_len]
+    } else {
+        buf[off + rec_len..off + rec_len]
+    }
+
+    DirRecordView {
+        record_len: rec_len_u8,
+        ext_attr_len: ext_attr_len,
+        extent_lba: extent_lba,
+        data_len: data_len,
+        recording_time: rec_time,
+        file_flags: file_flags,
+        file_unit_size: file_unit_size,
+        interleave_gap: interleave_gap,
+        vol_seq: vol_seq,
+        raw_identifier: buf[id_start..id_end],
+        system_use: su_slice,
+        dir_offset: dir_offset,
+    }
+}
+
+/// Parse a single Directory Record from `buf[off..]`.
+pub fn DirRecordView.parse(buf: [u8], off: u64, strict_both_endian: bool) -> DirRecordView fails { IsoError } {
+    let avail: u64 = if off <= buf.len() { buf.len() - off } else { 0u64 }
+    DirRecordView.parse_bounded(buf, off, avail, 0u64, strict_both_endian)?
+}
+
+@inline(always)
+pub fn DirRecordView.is_hidden(r: DirRecordView) -> bool {
+    (r.file_flags & FLAG_HIDDEN) != 0u8
+}
+
+@inline(always)
+pub fn DirRecordView.is_dir(r: DirRecordView) -> bool {
+    (r.file_flags & FLAG_DIRECTORY) != 0u8
+}
+
+@inline(always)
+pub fn DirRecordView.is_file(r: DirRecordView) -> bool {
+    (r.file_flags & FLAG_DIRECTORY) == 0u8
+}
+
+@inline(always)
+pub fn DirRecordView.is_associated(r: DirRecordView) -> bool {
+    (r.file_flags & FLAG_ASSOCIATED) != 0u8
+}
+
+@inline(always)
+pub fn DirRecordView.is_multi_extent(r: DirRecordView) -> bool {
+    (r.file_flags & FLAG_MULTI_EXTENT) != 0u8
+}
+
+/// True if this record is the `.` (current directory, identifier `0x00`) entry.
+@inline(always)
+pub fn DirRecordView.is_dot(r: DirRecordView) -> bool {
+    r.is_dir() && r.raw_identifier.len() == 1u64 && r.raw_identifier[0u64] == 0x00u8
+}
+
+/// True if this record is the `..` (parent directory, identifier `0x01`) entry.
+@inline(always)
+pub fn DirRecordView.is_dotdot(r: DirRecordView) -> bool {
+    r.is_dir() && r.raw_identifier.len() == 1u64 && r.raw_identifier[0u64] == 0x01u8
+}
+
+/// Parse the ISO 9660 file version suffix (`;1`..`;32767`) on regular files.
+/// Returns `1` if omitted on a file, or `0` for directories.
+pub fn DirRecordView.file_version(r: DirRecordView) -> u16 {
+    if r.is_dir() {
+        return 0u16
+    }
+    let raw: [u8] = r.raw_identifier
+    let n: u64 = raw.len()
+    let semi: Option<u64> = find_last_byte(raw, 0x3Bu8)
+    let .Some(idx) = semi else { return 1u16 }
+    if idx + 1u64 >= n {
+        return 1u16
+    }
+    let acc: u32 = 0u32
+    let i: u64 = idx + 1u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return 1u16
+        }
+        acc = acc * 10u32 + (b - 0x30u8).to_u32()
+        if acc > 65535u32 {
+            return 65535u16
+        }
+        i += 1u64
+    }
+    acc.to_u16()
+}
+
+/// Normalized ISO 9660 Level 1/2 identifier view (zero-alloc):
+/// - `0x00` -> `.Dot` (`"."`)
+/// - `0x01` -> `.DotDot` (`".."`)
+/// - Regular files: `.Name { bytes }` with `;version` suffix and any trailing `.` stripped.
+/// - Regular directories: `.Name { bytes: raw_identifier }`.
+pub fn DirRecordView.identifier(r: DirRecordView) -> DirNameView {
+    if r.is_dot() {
+        return .Dot
+    }
+    if r.is_dotdot() {
+        return .DotDot
+    }
+    if r.is_dir() {
+        return .Name { bytes: r.raw_identifier }
+    }
+    .Name { bytes: strip_iso_file_suffix(r.raw_identifier) }
+}
+
+/// Normalized raw identifier slice directly inside the ISO image (`[0x00]`/`[0x01]` unchanged
+/// for `.`/`..`; `;version` and trailing `.` stripped for regular files).
+pub fn DirRecordView.stripped_raw_identifier(r: DirRecordView) -> [u8] {
+    if r.is_dir() {
+        r.raw_identifier
+    } else {
+        strip_iso_file_suffix(r.raw_identifier)
+    }
+}
+
+/// Decode the entry's identifier directly into caller buffer `out` as UTF-8 with **0 heap allocations**.
+/// - Handles `.` (`0x00`) and `..` (`0x01`) for both ISO 9660 and Joliet.
+/// - When `is_joliet` is `true`, decodes UTF-16BE -> UTF-8 and strips `;version` and trailing `.` on files.
+/// - When `is_joliet` is `false`, writes the normalized ISO 9660 identifier.
+/// Returns the number of UTF-8 bytes written.
+pub fn DirRecordView.name_utf8_into(r: DirRecordView, is_joliet: bool, mut out: [u8]) -> u64 fails { IsoError } {
+    if r.is_dot() {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = 0x2Eu8
+        return 1u64
+    }
+    if r.is_dotdot() {
+        if out.len() < 2u64 {
+            fail .BufferTooSmall { needed: 2u64, available: out.len() }
+        }
+        out[0u64] = 0x2Eu8
+        out[1u64] = 0x2Eu8
+        return 2u64
+    }
+    if !is_joliet {
+        let norm: [u8] = r.stripped_raw_identifier()
+        let n: u64 = norm.len()
+        if n > out.len() {
+            fail .BufferTooSmall { needed: n, available: out.len() }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = norm[i]
+            i += 1u64
+        }
+        return n
+    }
+    let written: u64 = utf16be_to_utf8_into(r.raw_identifier, mut out)?
+    if r.is_dir() {
+        return written
+    }
+    let trimmed: [u8] = strip_iso_file_suffix(out[0u64..written])
+    trimmed.len()
+}
+
+/// Zero-allocation comparison of this entry's ISO or Joliet name against UTF-8 `target`.
+pub fn DirRecordView.matches_name(r: DirRecordView, target: [u8], opts: LookupOptions) -> bool {
+    let is_joliet: bool = match opts.mode {
+        .Joliet => true,
+        .Iso9660 | .RockRidge => false,
+    }
+    if !is_joliet {
+        let id: DirNameView = r.identifier()
+        if opts.case_insensitive {
+            return id.eq_ascii_ignore_case(target)
+        }
+        return id.eq_bytes(target)
+    }
+    // Joliet identifiers are at most 255 bytes UTF-16BE -> at most 384 bytes UTF-8 (stack buffer).
+    let buf: [u8; 384] = [0u8; 384]
+    let len_opt: Option<u64> = {
+        let w: u64 = r.name_utf8_into(true, mut buf)?
+        .Some(w)
+    } catch {
+        IsoError.InvalidUtf16
+        | IsoError.BufferTooSmall { .. }
+        | IsoError.Truncated { .. }
+        | IsoError.IntegerOverflow
+        | IsoError.InvalidMagic { .. }
+        | IsoError.InvalidDescriptorVersion { .. }
+        | IsoError.MissingPrimaryVolumeDescriptor
+        | IsoError.MissingTerminator
+        | IsoError.UnsupportedBlockSize { .. }
+        | IsoError.BothEndianMismatch16 { .. }
+        | IsoError.BothEndianMismatch32 { .. }
+        | IsoError.InvalidDirRecordLength { .. }
+        | IsoError.InvalidIdentifierLength { .. }
+        | IsoError.InvalidDateTime
+        | IsoError.ExtentOutOfBounds { .. }
+        | IsoError.InvalidPathTable { .. }
+        | IsoError.InvalidSuspEntry { .. }
+        | IsoError.SuspContinuationLoop { .. }
+        | IsoError.PathTooDeep { .. }
+        | IsoError.NotADirectory
+        | IsoError.NotAFile
+        | IsoError.MultiExtentInvalid { .. }
+        | IsoError.InvalidWriterInput => .None,
+    }
+    let .Some(wlen) = len_opt else { return false }
+    let decoded: [u8] = buf[0u64..wlen]
+    if opts.case_insensitive {
+        slice_eq_ascii_ignore_case(decoded, target)
+    } else {
+        slice_eq(decoded, target)
+    }
+}
+
+/// Find the last index of `needle` inside `s`.
+@inline(always)
+priv fn find_last_byte(s: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Strip `;digits` version suffix and any single trailing `.` from a regular file identifier.
+@inline(always)
+pub fn strip_iso_file_suffix(raw: [u8]) -> [u8] {
+    let end: u64 = raw.len()
+    if find_last_byte(raw, 0x3Bu8) is .Some(semi) {
+        let digits_ok: bool = semi + 1u64 < end
+        let k: u64 = semi + 1u64
+        while k < end {
+            let c: u8 = raw[k]
+            if c < 0x30u8 || c > 0x39u8 {
+                digits_ok = false
+                break
+            }
+            k += 1u64
+        }
+        if digits_ok {
+            end = semi
+        }
+    }
+    if end > 0u64 && raw[end - 1u64] == 0x2Eu8 {
+        end -= 1u64
+    }
+    raw[0u64..end]
+}
+
+// ---------------------------------------------------------------------------
+// Directory Entry Iterator (Zero-Alloc, Sector-Boundary Safe)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over all Directory Records in an ECMA-119 directory extent.
+/// Properly advances across logical sector boundaries (`2048` bytes) whenever a zero
+/// length byte (`record_len == 0`) or insufficient trailing space (`< 34` bytes) is encountered.
+@derive(Copy)
+pub struct DirEntryIter {
+    priv data: [u8]
+    priv start_offset: u64
+    priv total_len: u64
+    priv pos: u64
+    priv block_size: u64
+    priv strict_both_endian: bool
+}
+
+/// Create a `DirEntryIter` for directory record `dir` inside `image`.
+pub fn DirEntryIter.from_dir(
+    image: [u8],
+    dir: DirRecordView,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> DirEntryIter from { image } fails { IsoError } {
+    if !dir.is_dir() {
+        fail .NotADirectory
+    }
+    if block_size == 0u64 {
+        fail .UnsupportedBlockSize { block_size: 0u16 }
+    }
+    let start_offset: u64 = checked_mul_u64(dir.extent_lba.to_u64(), block_size)?
+    let total_len: u64 = dir.data_len.to_u64()
+    let end_offset: u64 = checked_add_u64(start_offset, total_len)?
+    if end_offset > image.len() {
+        fail .ExtentOutOfBounds {
+            lba: dir.extent_lba.to_u64(),
+            length: total_len,
+            image_len: image.len(),
+        }
+    }
+    DirEntryIter {
+        data: image,
+        start_offset: start_offset,
+        total_len: total_len,
+        pos: 0u64,
+        block_size: block_size,
+        strict_both_endian: strict_both_endian,
+    }
+}
+
+/// Create a `DirEntryIter` starting at a specific byte offset inside `dir`'s extent.
+pub fn DirEntryIter.from_dir_at(
+    image: [u8],
+    dir: DirRecordView,
+    start_pos: u64,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> DirEntryIter from { image } fails { IsoError } {
+    let it: DirEntryIter = DirEntryIter.from_dir(image, dir, block_size, strict_both_endian)?
+    it.pos = if start_pos <= it.total_len { start_pos } else { it.total_len }
+    it
+}
+
+/// Advance and return the next `DirRecordView`, or `.None` at the end of the directory.
+pub fn DirEntryIter.next(mut it: DirEntryIter) -> Option<DirRecordView> fails { IsoError } {
+    while it.pos < it.total_len {
+        let in_sector: u64 = it.pos % it.block_size
+        let rem_sector: u64 = it.block_size - in_sector
+        let rem_total: u64 = it.total_len - it.pos
+        let max_rec: u64 = if rem_sector < rem_total { rem_sector } else { rem_total }
+
+        if max_rec < MIN_DIR_RECORD_LEN {
+            it.pos = checked_add_u64(it.pos, rem_sector)?
+            continue
+        }
+
+        let abs_off: u64 = it.start_offset + it.pos
+        if it.data[abs_off] == 0u8 {
+            // ECMA-119 §6.8.1.1: zero byte marks end of entries in this sector; jump to next sector.
+            it.pos = checked_add_u64(it.pos, rem_sector)?
+            continue
+        }
+
+        let rec: DirRecordView = DirRecordView.parse_bounded(
+            it.data,
+            abs_off,
+            max_rec,
+            it.pos,
+            it.strict_both_endian,
+        )?
+        it.pos += rec.record_len.to_u64()
+        return .Some(rec)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Extent File Iterator (ECMA-119 §6.5.1, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// One data extent slice of a single-extent or multi-extent file.
+@derive(Copy)
+pub struct FileExtentView {
+    /// Extent index (`0, 1, ...`).
+    pub index: u64
+    /// Logical Block Address of this extent.
+    pub extent_lba: u32
+    /// Zero-copy data bytes for this extent.
+    pub data: [u8]
+    /// True if another extent follows this one (`FLAG_MULTI_EXTENT` set).
+    pub has_more: bool
+}
+
+/// Zero-allocation iterator over all extents belonging to a file (single-extent or multi-extent).
+@derive(Copy)
+pub struct MultiExtentIter {
+    priv image: [u8]
+    priv dir_iter: DirEntryIter
+    priv first: DirRecordView
+    priv yielded_first: bool
+    priv done: bool
+    priv count: u64
+    priv block_size: u64
+}
+
+/// Begin iterating all extents of `first` located inside directory `parent`.
+pub fn MultiExtentIter.new(
+    image: [u8],
+    parent: DirRecordView,
+    first: DirRecordView,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> MultiExtentIter from { image, first } fails { IsoError } {
+    if first.is_dir() {
+        fail .NotAFile
+    }
+    let next_off: u64 = checked_add_u64(first.dir_offset, first.record_len.to_u64())?
+    let dir_iter: DirEntryIter = DirEntryIter.from_dir_at(
+        image, parent, next_off, block_size, strict_both_endian,
+    )?
+    MultiExtentIter {
+        image: image,
+        dir_iter: dir_iter,
+        first: first,
+        yielded_first: false,
+        done: false,
+        count: 0u64,
+        block_size: block_size,
+    }
+}
+
+/// Return the next file extent slice, or `.None` after the final extent.
+pub fn MultiExtentIter.next(mut it: MultiExtentIter) -> Option<FileExtentView> fails { IsoError } {
+    if it.done {
+        return .None
+    }
+    if it.count >= MAX_MULTI_EXTENTS {
+        fail .MultiExtentInvalid { count: it.count }
+    }
+    let rec: DirRecordView = if !it.yielded_first {
+        it.yielded_first = true
+        it.first
+    } else {
+        let next_opt: Option<DirRecordView> = it.dir_iter.next()?
+        let .Some(r) = next_opt else {
+            fail .MultiExtentInvalid { count: it.count }
+        }
+        if r.is_dir() || !slice_eq(r.raw_identifier, it.first.raw_identifier) {
+            fail .MultiExtentInvalid { count: it.count }
+        }
+        r
+    }
+
+    let len: u64 = rec.data_len.to_u64()
+    let slice_data: [u8] = if len == 0u64 {
+        it.image[0u64..0u64]
+    } else {
+        let start: u64 = checked_mul_u64(rec.extent_lba.to_u64(), it.block_size)?
+        let end: u64 = checked_add_u64(start, len)?
+        if end > it.image.len() {
+            fail .ExtentOutOfBounds {
+                lba: rec.extent_lba.to_u64(),
+                length: len,
+                image_len: it.image.len(),
+            }
+        }
+        it.image[start..end]
+    }
+
+    let idx: u64 = it.count
+    it.count += 1u64
+    let more: bool = rec.is_multi_extent()
+    if !more {
+        it.done = true
+    }
+    .Some(FileExtentView {
+        index: idx,
+        extent_lba: rec.extent_lba,
+        data: slice_data,
+        has_more: more,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Path Table (ECMA-119 §9.4, Type L & Type M, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Byte order of an ISO 9660 Path Table (`TypeL` = little-endian, `TypeM` = big-endian).
+@derive(Copy, Eq, Show)
+pub enum PathTableEndian {
+    TypeL
+    TypeM
+}
+
+/// Zero-allocation parsed view of a single ECMA-119 Path Table Record.
+@derive(Copy)
+pub struct PathTableEntryView {
+    /// 1-based directory number of this entry within the Path Table.
+    pub dir_number: u16
+    /// Length of directory identifier in bytes (`>= 1`).
+    pub id_len: u8
+    /// Extended Attribute Record length.
+    pub ext_attr_len: u8
+    /// Logical Block Address of this directory's extent.
+    pub extent_lba: u32
+    /// 1-based directory number of the parent directory (`1` for root).
+    pub parent_dir_number: u16
+    /// Raw directory identifier slice (`[0x00]` for root).
+    pub raw_identifier: [u8]
+}
+
+/// True if this Path Table entry is the root directory (`[0x00]`).
+@inline(always)
+pub fn PathTableEntryView.is_root(e: PathTableEntryView) -> bool {
+    e.raw_identifier.len() == 1u64 && e.raw_identifier[0u64] == 0x00u8
+}
+
+/// Decode the directory name into `out` as UTF-8 (`"/"` for root, UTF-16BE->UTF-8 if Joliet).
+pub fn PathTableEntryView.name_utf8_into(e: PathTableEntryView, is_joliet: bool, mut out: [u8]) -> u64 fails { IsoError } {
+    if e.is_root() {
+        if out.len() < 1u64 {
+            fail .BufferTooSmall { needed: 1u64, available: out.len() }
+        }
+        out[0u64] = 0x2Fu8
+        return 1u64
+    }
+    if !is_joliet {
+        let n: u64 = e.raw_identifier.len()
+        if n > out.len() {
+            fail .BufferTooSmall { needed: n, available: out.len() }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = e.raw_identifier[i]
+            i += 1u64
+        }
+        return n
+    }
+    utf16be_to_utf8_into(e.raw_identifier, mut out)?
+}
+
+/// Zero-allocation iterator over an ECMA-119 Type L or Type M Path Table.
+@derive(Copy)
+pub struct PathTableIter {
+    priv table: [u8]
+    priv pos: u64
+    priv endian: PathTableEndian
+    priv next_dir_num: u32
+}
+
+/// Create a Path Table iterator over raw path table slice `table`.
+pub fn PathTableIter.new(table: [u8], endian: PathTableEndian) -> PathTableIter {
+    PathTableIter {
+        table: table,
+        pos: 0u64,
+        endian: endian,
+        next_dir_num: 1u32,
+    }
+}
+
+/// Return the next `PathTableEntryView`, or `.None` at the end of the table.
+pub fn PathTableIter.next(mut it: PathTableIter) -> Option<PathTableEntryView> fails { IsoError } {
+    let n: u64 = it.table.len()
+    if it.pos >= n {
+        return .None
+    }
+    if n - it.pos < 8u64 {
+        fail .InvalidPathTable { offset: it.pos }
+    }
+    let id_len_u8: u8 = it.table[it.pos]
+    let id_len: u64 = id_len_u8.to_u64()
+    if id_len == 0u64 {
+        fail .InvalidPathTable { offset: it.pos }
+    }
+    let ext_attr_len: u8 = it.table[it.pos + 1u64]
+    let extent_lba: u32 = match it.endian {
+        .TypeL => std.bytes.load_u32_le(it.table, it.pos + 2u64),
+        .TypeM => std.bytes.load_u32_be(it.table, it.pos + 2u64),
+    }
+    let parent_num: u16 = match it.endian {
+        .TypeL => std.bytes.load_u16_le(it.table, it.pos + 6u64),
+        .TypeM => std.bytes.load_u16_be(it.table, it.pos + 6u64),
+    }
+    let pad: u64 = id_len & 1u64
+    let id_start: u64 = it.pos + 8u64
+    let id_end: u64 = checked_add_u64(id_start, id_len)?
+    let rec_end: u64 = checked_add_u64(id_end, pad)?
+    if id_end > n {
+        fail .InvalidPathTable { offset: it.pos }
+    }
+    if it.next_dir_num > 65535u32 {
+        fail .IntegerOverflow
+    }
+    let dir_num: u16 = it.next_dir_num.to_u16()
+    it.next_dir_num += 1u32
+    it.pos = if rec_end <= n { rec_end } else { n }
+
+    .Some(PathTableEntryView {
+        dir_number: dir_num,
+        id_len: id_len_u8,
+        ext_attr_len: ext_attr_len,
+        extent_lba: extent_lba,
+        parent_dir_number: parent_num,
+        raw_identifier: it.table[id_start..id_end],
+    })
+}

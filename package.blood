@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation binary codec for ISO 9660 / ECMA-119, Microsoft Joliet
+/// (UCS-2 / UTF-16BE), and IEEE P1281/P1282 Rock Ridge (SUSP/RRIP) optical disc
+/// filesystem images: Primary/Supplementary/Boot/Partition Volume Descriptors,
+/// both-endian validation, Path Tables (Type L & M), multi-sector Directory Records,
+/// multi-extent file streams, zero-alloc views (`Iso9660View`, `DirRecordView`,
+/// `DirEntryIter`, `PathTableIter`, `SuspIter`), and canonical round-trip `Iso9660Writer`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "iso9660"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

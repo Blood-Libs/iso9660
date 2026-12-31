@@ -1,0 +1,1402 @@
+/// Zero-allocation ISO 9660 / ECMA-119 Volume Descriptors (Boot Record, Primary,
+/// Supplementary / Joliet auto-detection, Volume Partition, Set Terminator), timestamps
+/// (`DecDateTime`, `RecordingDateTime`), and the top-level zero-copy image handle `Iso9660View`.
+namespace iso9660
+
+// ---------------------------------------------------------------------------
+// Volume Descriptor Types & Joliet Escape Detection
+// ---------------------------------------------------------------------------
+
+pub const VD_TYPE_BOOT_RECORD: u8 = 0u8
+pub const VD_TYPE_PRIMARY: u8 = 1u8
+pub const VD_TYPE_SUPPLEMENTARY: u8 = 2u8
+pub const VD_TYPE_PARTITION: u8 = 3u8
+pub const VD_TYPE_TERMINATOR: u8 = 255u8
+
+/// Kind of ECMA-119 Volume Descriptor sector.
+@derive(Copy, Eq, Show)
+pub enum VolumeDescriptorKind {
+    BootRecord
+    Primary
+    Supplementary
+    VolumePartition
+    SetTerminator
+    Unknown { pub raw: u8 }
+}
+
+/// Detected Microsoft Joliet UCS-2 Escape Sequence level on a Supplementary Volume Descriptor.
+@derive(Copy, Eq, Show)
+pub enum JolietLevel {
+    None
+    /// UCS-2 Level 1 (`%/@` -> bytes `0x25, 0x2F, 0x40`).
+    Level1
+    /// UCS-2 Level 2 (`%/C` -> bytes `0x25, 0x2F, 0x43`).
+    Level2
+    /// UCS-2 Level 3 (`%/E` -> bytes `0x25, 0x2F, 0x45`).
+    Level3
+}
+
+@inline(always)
+pub fn JolietLevel.rank(lvl: JolietLevel) -> u8 {
+    match lvl {
+        .None => 0u8,
+        .Level1 => 1u8,
+        .Level2 => 2u8,
+        .Level3 => 3u8,
+    }
+}
+
+@inline(always)
+pub fn JolietLevel.is_joliet(lvl: JolietLevel) -> bool {
+    lvl.rank() > 0u8
+}
+
+/// Scan the 32-byte SVD Escape Sequences field (`sector[88..120]`) for Joliet UCS-2 signatures.
+pub fn detect_joliet_escape(esc: [u8]) -> JolietLevel {
+    let n: u64 = esc.len()
+    let i: u64 = 0u64
+    let best: JolietLevel = .None
+    while i + 2u64 < n {
+        if esc[i] == 0x25u8 && esc[i + 1u64] == 0x2Fu8 {
+            let b2: u8 = esc[i + 2u64]
+            let lvl: JolietLevel = if b2 == 0x40u8 {
+                .Level1
+            } else if b2 == 0x43u8 {
+                .Level2
+            } else if b2 == 0x45u8 {
+                .Level3
+            } else {
+                .None
+            }
+            if lvl.rank() > best.rank() {
+                best = lvl
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps (17-Byte ASCII Decimal & 7-Byte Binary Directory Recording)
+// ---------------------------------------------------------------------------
+
+/// 17-byte ECMA-119 §8.4.26.1 Volume Descriptor ASCII date/time (`YYYYMMDDHHMMSScc` + TZ).
+@derive(Copy, Eq, Show)
+pub struct DecDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub centisecond: u8
+    /// Signed 15-minute GMT offset (`-48..=+52`).
+    pub tz_offset_15min: i8
+    /// True when all 16 ASCII digit bytes are `'0'` or `0x00` (ECMA-119 unspecified time).
+    pub is_unspecified: bool
+}
+
+/// Construct an ECMA-119 unspecified timestamp (`"0000000000000000\0"`).
+pub fn DecDateTime.unspecified() -> DecDateTime {
+    DecDateTime {
+        year: 0u16,
+        month: 0u8,
+        day: 0u8,
+        hour: 0u8,
+        minute: 0u8,
+        second: 0u8,
+        centisecond: 0u8,
+        tz_offset_15min: 0i8,
+        is_unspecified: true,
+    }
+}
+
+/// Construct an explicit calendar timestamp.
+pub fn DecDateTime.new(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    centisecond: u8,
+    tz_offset_15min: i8,
+) -> DecDateTime {
+    DecDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        centisecond: centisecond,
+        tz_offset_15min: tz_offset_15min,
+        is_unspecified: false,
+    }
+}
+
+/// Parse a 17-byte ASCII decimal date/time from `buf[off..off+17]`.
+/// Treats all-zero (`0x00`), all-space (`0x20`), or `"0000000000000000"` fields as unspecified.
+pub fn DecDateTime.parse(buf: [u8], off: u64) -> DecDateTime fails { IsoError } {
+    let end: u64 = checked_add_u64(off, 17u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    let all_unspec: bool = true
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u8 = buf[off + i]
+        if b != 0x30u8 && b != 0x00u8 && b != 0x20u8 {
+            all_unspec = false
+            break
+        }
+        i += 1u64
+    }
+    if all_unspec {
+        return DecDateTime.unspecified()
+    }
+    let year: u16 = parse_dec_u16_lenient(buf, off, 4u64)
+    let month: u8 = parse_dec_u8_lenient(buf, off + 4u64, 2u64)
+    let day: u8 = parse_dec_u8_lenient(buf, off + 6u64, 2u64)
+    let hour: u8 = parse_dec_u8_lenient(buf, off + 8u64, 2u64)
+    let minute: u8 = parse_dec_u8_lenient(buf, off + 10u64, 2u64)
+    let second: u8 = parse_dec_u8_lenient(buf, off + 12u64, 2u64)
+    let cs: u8 = parse_dec_u8_lenient(buf, off + 14u64, 2u64)
+    let tz: i8 = buf[off + 16u64].to_i8()
+    DecDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        centisecond: cs,
+        tz_offset_15min: tz,
+        is_unspecified: false,
+    }
+}
+
+/// Strict 17-byte ASCII decimal date/time parser rejecting non-digit bytes.
+pub fn DecDateTime.parse_strict(buf: [u8], off: u64) -> DecDateTime fails { IsoError } {
+    let end: u64 = checked_add_u64(off, 17u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    let i: u64 = 0u64
+    let all_zero: bool = true
+    while i < 16u64 {
+        let b: u8 = buf[off + i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .InvalidDateTime
+        }
+        if b != 0x30u8 {
+            all_zero = false
+        }
+        i += 1u64
+    }
+    if all_zero {
+        return DecDateTime.unspecified()
+    }
+    let dt: DecDateTime = DecDateTime.parse(buf, off)?
+    if dt.month < 1u8 || dt.month > 12u8 || dt.day < 1u8 || dt.day > 31u8
+        || dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 || dt.centisecond > 99u8 {
+        fail .InvalidDateTime
+    }
+    dt
+}
+
+priv fn parse_dec_u16_lenient(buf: [u8], off: u64, digits: u64) -> u16 {
+    let acc: u16 = 0u16
+    let i: u64 = 0u64
+    while i < digits {
+        let b: u8 = buf[off + i]
+        let d: u16 = if b >= 0x30u8 && b <= 0x39u8 { (b - 0x30u8).to_u16() } else { 0u16 }
+        acc = acc * 10u16 + d
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_dec_u8_lenient(buf: [u8], off: u64, digits: u64) -> u8 {
+    parse_dec_u16_lenient(buf, off, digits).to_u8()
+}
+
+/// 7-byte ECMA-119 §9.1.5 Directory Record binary date/time.
+@derive(Copy, Eq, Show)
+pub struct RecordingDateTime {
+    /// Number of years since 1900 (`0..=255`, e.g. `126` = year `2026`).
+    pub years_since_1900: u8
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    /// Signed 15-minute GMT offset (`-48..=+52`).
+    pub tz_offset_15min: i8
+}
+
+/// Parse a 7-byte binary recording date/time from `buf[off..off+7]`.
+pub fn RecordingDateTime.parse(buf: [u8], off: u64) -> RecordingDateTime fails { IsoError } {
+    let end: u64 = checked_add_u64(off, 7u64)?
+    if end > buf.len() {
+        fail .Truncated { needed: end, available: buf.len() }
+    }
+    RecordingDateTime {
+        years_since_1900: buf[off],
+        month: buf[off + 1u64],
+        day: buf[off + 2u64],
+        hour: buf[off + 3u64],
+        minute: buf[off + 4u64],
+        second: buf[off + 5u64],
+        tz_offset_15min: buf[off + 6u64].to_i8(),
+    }
+}
+
+/// Calendar year (`1900 + years_since_1900`).
+@inline(always)
+pub fn RecordingDateTime.year(dt: RecordingDateTime) -> u16 {
+    1900u16 + dt.years_since_1900.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Volume Descriptor Views (PVD, SVD/Joliet, Boot Record, Volume Partition)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view of a Primary or Supplementary Volume Descriptor sector.
+@derive(Copy)
+pub struct VolumeDescriptorView {
+    pub lba: u64
+    pub kind: VolumeDescriptorKind
+    pub version: u8
+    pub sector: [u8]
+    pub volume_flags: u8
+    pub joliet_level: JolietLevel
+    pub volume_space_size: u32
+    pub volume_set_size: u16
+    pub volume_seq_number: u16
+    pub logical_block_size: u16
+    pub path_table_size: u32
+    pub type_l_path_table: u32
+    pub opt_type_l_path_table: u32
+    pub type_m_path_table: u32
+    pub opt_type_m_path_table: u32
+    pub root_record: DirRecordView
+    pub creation_time: DecDateTime
+    pub modification_time: DecDateTime
+    pub expiration_time: DecDateTime
+    pub effective_time: DecDateTime
+    pub file_structure_version: u8
+}
+
+/// Parse a 2,048-byte Primary (type 1) or Supplementary (type 2) Volume Descriptor sector.
+pub fn VolumeDescriptorView.parse_sector(
+    sector: [u8],
+    lba: u64,
+    strict_both_endian: bool,
+) -> VolumeDescriptorView fails { IsoError } {
+    if sector.len() < SECTOR_SIZE {
+        fail .Truncated { needed: SECTOR_SIZE, available: sector.len() }
+    }
+    check_vd_magic_and_version(sector, lba)?
+    let type_code: u8 = sector[0u64]
+    let kind: VolumeDescriptorKind = if type_code == VD_TYPE_PRIMARY {
+        .Primary
+    } else if type_code == VD_TYPE_SUPPLEMENTARY {
+        .Supplementary
+    } else {
+        .Unknown { raw: type_code }
+    }
+    let version: u8 = sector[6u64]
+    let volume_flags: u8 = sector[7u64]
+    let volume_space_size: u32 = read_u32_lsb_msb(sector, 80u64, strict_both_endian)?
+    let joliet_level: JolietLevel = if type_code == VD_TYPE_SUPPLEMENTARY {
+        detect_joliet_escape(sector[88u64..120u64])
+    } else {
+        .None
+    }
+    let volume_set_size: u16 = read_u16_lsb_msb(sector, 120u64, strict_both_endian)?
+    let volume_seq_number: u16 = read_u16_lsb_msb(sector, 124u64, strict_both_endian)?
+    let logical_block_size: u16 = read_u16_lsb_msb(sector, 128u64, strict_both_endian)?
+    let path_table_size: u32 = read_u32_lsb_msb(sector, 132u64, strict_both_endian)?
+    let type_l_path_table: u32 = std.bytes.load_u32_le(sector, 140u64)
+    let opt_type_l_path_table: u32 = std.bytes.load_u32_le(sector, 144u64)
+    let type_m_path_table: u32 = std.bytes.load_u32_be(sector, 148u64)
+    let opt_type_m_path_table: u32 = std.bytes.load_u32_be(sector, 152u64)
+
+    let root_record: DirRecordView = DirRecordView.parse_bounded(
+        sector, 156u64, 34u64, 0u64, strict_both_endian,
+    )?
+    if !root_record.is_dir() {
+        fail .NotADirectory
+    }
+
+    let creation_time: DecDateTime = DecDateTime.parse(sector, 813u64)?
+    let modification_time: DecDateTime = DecDateTime.parse(sector, 830u64)?
+    let expiration_time: DecDateTime = DecDateTime.parse(sector, 847u64)?
+    let effective_time: DecDateTime = DecDateTime.parse(sector, 864u64)?
+    let file_structure_version: u8 = sector[881u64]
+
+    VolumeDescriptorView {
+        lba: lba,
+        kind: kind,
+        version: version,
+        sector: sector[0u64..SECTOR_SIZE],
+        volume_flags: volume_flags,
+        joliet_level: joliet_level,
+        volume_space_size: volume_space_size,
+        volume_set_size: volume_set_size,
+        volume_seq_number: volume_seq_number,
+        logical_block_size: logical_block_size,
+        path_table_size: path_table_size,
+        type_l_path_table: type_l_path_table,
+        opt_type_l_path_table: opt_type_l_path_table,
+        type_m_path_table: type_m_path_table,
+        opt_type_m_path_table: opt_type_m_path_table,
+        root_record: root_record,
+        creation_time: creation_time,
+        modification_time: modification_time,
+        expiration_time: expiration_time,
+        effective_time: effective_time,
+        file_structure_version: file_structure_version,
+    }
+}
+
+/// Trimmed System Identifier (`sector[8..40]`).
+@inline(always)
+pub fn VolumeDescriptorView.system_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[8u64..40u64])
+}
+
+/// Trimmed Volume Identifier (`sector[40..72]`).
+@inline(always)
+pub fn VolumeDescriptorView.volume_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[40u64..72u64])
+}
+
+/// Raw 32-byte Escape Sequences field (`sector[88..120]`, populated on SVD).
+@inline(always)
+pub fn VolumeDescriptorView.escape_sequences(vd: VolumeDescriptorView) -> [u8] {
+    vd.sector[88u64..120u64]
+}
+
+/// Trimmed Volume Set Identifier (`sector[190..318]`).
+@inline(always)
+pub fn VolumeDescriptorView.volume_set_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[190u64..318u64])
+}
+
+/// Trimmed Publisher Identifier (`sector[318..446]`).
+@inline(always)
+pub fn VolumeDescriptorView.publisher_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[318u64..446u64])
+}
+
+/// Trimmed Data Preparer Identifier (`sector[446..574]`).
+@inline(always)
+pub fn VolumeDescriptorView.preparer_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[446u64..574u64])
+}
+
+/// Trimmed Application Identifier (`sector[574..702]`).
+@inline(always)
+pub fn VolumeDescriptorView.application_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[574u64..702u64])
+}
+
+/// Trimmed Copyright File Identifier (ECMA-119 `sector[702..739]`, 37 bytes).
+@inline(always)
+pub fn VolumeDescriptorView.copyright_file_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[702u64..739u64])
+}
+
+/// Trimmed Abstract File Identifier (ECMA-119 `sector[739..776]`, 37 bytes).
+@inline(always)
+pub fn VolumeDescriptorView.abstract_file_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[739u64..776u64])
+}
+
+/// Trimmed Bibliographic File Identifier (ECMA-119 `sector[776..813]`, 37 bytes).
+@inline(always)
+pub fn VolumeDescriptorView.bibliographic_file_id(vd: VolumeDescriptorView) -> [u8] {
+    trim_right_spaces(vd.sector[776u64..813u64])
+}
+
+/// Raw 512-byte Application Use area (`sector[883..1395]`).
+@inline(always)
+pub fn VolumeDescriptorView.application_use(vd: VolumeDescriptorView) -> [u8] {
+    vd.sector[883u64..1395u64]
+}
+
+/// Decode a Joliet UCS-2BE `volume_id` (`sector[40..72]`) into UTF-8 inside `out`, trimming trailing spaces.
+pub fn VolumeDescriptorView.volume_id_utf8_into(vd: VolumeDescriptorView, mut out: [u8]) -> u64 fails { IsoError } {
+    if !vd.joliet_level.is_joliet() {
+        let vid: [u8] = vd.volume_id()
+        let n: u64 = vid.len()
+        if n > out.len() {
+            fail .BufferTooSmall { needed: n, available: out.len() }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out[i] = vid[i]
+            i += 1u64
+        }
+        return n
+    }
+    let raw: [u8] = vd.sector[40u64..72u64]
+    let end: u64 = 32u64
+    while end >= 2u64 {
+        let u: u16 = std.bytes.load_u16_be(raw, end - 2u64)
+        if u == 0x0020u16 || u == 0x0000u16 {
+            end -= 2u64
+        } else {
+            break
+        }
+    }
+    utf16be_to_utf8_into(raw[0u64..end], mut out)?
+}
+
+/// Zero-allocation view of an ECMA-119 Boot Record Volume Descriptor (type `0`).
+@derive(Copy)
+pub struct BootRecordView {
+    pub lba: u64
+    pub sector: [u8]
+}
+
+@inline(always)
+pub fn BootRecordView.boot_system_id(b: BootRecordView) -> [u8] {
+    trim_right_spaces(b.sector[7u64..39u64])
+}
+
+@inline(always)
+pub fn BootRecordView.boot_id(b: BootRecordView) -> [u8] {
+    trim_right_spaces(b.sector[39u64..71u64])
+}
+
+@inline(always)
+pub fn BootRecordView.boot_system_use(b: BootRecordView) -> [u8] {
+    b.sector[71u64..SECTOR_SIZE]
+}
+
+/// Zero-allocation view of an ECMA-119 Volume Partition Descriptor (type `3`).
+@derive(Copy)
+pub struct PartitionDescriptorView {
+    pub lba: u64
+    pub sector: [u8]
+    pub partition_location: u32
+    pub partition_size: u32
+}
+
+@inline(always)
+pub fn PartitionDescriptorView.system_id(p: PartitionDescriptorView) -> [u8] {
+    trim_right_spaces(p.sector[8u64..40u64])
+}
+
+@inline(always)
+pub fn PartitionDescriptorView.partition_id(p: PartitionDescriptorView) -> [u8] {
+    trim_right_spaces(p.sector[40u64..72u64])
+}
+
+@inline(always)
+pub fn PartitionDescriptorView.system_use(p: PartitionDescriptorView) -> [u8] {
+    p.sector[88u64..SECTOR_SIZE]
+}
+
+/// Typed element yielded by `VolumeDescriptorIter`.
+@derive(Copy)
+pub enum VolumeDescriptorItem {
+    BootRecord { pub boot: BootRecordView }
+    Primary { pub vd: VolumeDescriptorView }
+    Supplementary { pub vd: VolumeDescriptorView }
+    Partition { pub part: PartitionDescriptorView }
+    Terminator { pub lba: u64 }
+    Unknown { pub lba: u64, pub raw_type: u8 }
+}
+
+/// Zero-allocation iterator over every Volume Descriptor starting at sector `16` until Terminator.
+@derive(Copy)
+pub struct VolumeDescriptorIter {
+    priv data: [u8]
+    priv lba: u64
+    priv strict_both_endian: bool
+    priv done: bool
+}
+
+pub fn VolumeDescriptorIter.new(data: [u8], strict_both_endian: bool) -> VolumeDescriptorIter {
+    VolumeDescriptorIter {
+        data: data,
+        lba: SYSTEM_AREA_SECTORS,
+        strict_both_endian: strict_both_endian,
+        done: false,
+    }
+}
+
+pub fn VolumeDescriptorIter.next(mut it: VolumeDescriptorIter) -> Option<VolumeDescriptorItem> fails { IsoError } {
+    if it.done {
+        return .None
+    }
+    if it.lba - SYSTEM_AREA_SECTORS >= MAX_VD_SECTORS {
+        fail .MissingTerminator
+    }
+    let off: u64 = checked_mul_u64(it.lba, SECTOR_SIZE)?
+    let end: u64 = checked_add_u64(off, SECTOR_SIZE)?
+    if end > it.data.len() {
+        fail .Truncated { needed: end, available: it.data.len() }
+    }
+    let sec: [u8] = it.data[off..end]
+    check_vd_magic_and_version(sec, it.lba)?
+    let cur_lba: u64 = it.lba
+    it.lba += 1u64
+    let ty: u8 = sec[0u64]
+    if ty == VD_TYPE_BOOT_RECORD {
+        .Some(.BootRecord { boot: BootRecordView { lba: cur_lba, sector: sec } })
+    } else if ty == VD_TYPE_PRIMARY {
+        let vd: VolumeDescriptorView = VolumeDescriptorView.parse_sector(sec, cur_lba, it.strict_both_endian)?
+        .Some(.Primary { vd: vd })
+    } else if ty == VD_TYPE_SUPPLEMENTARY {
+        let vd: VolumeDescriptorView = VolumeDescriptorView.parse_sector(sec, cur_lba, it.strict_both_endian)?
+        .Some(.Supplementary { vd: vd })
+    } else if ty == VD_TYPE_PARTITION {
+        let loc: u32 = read_u32_lsb_msb(sec, 72u64, it.strict_both_endian)?
+        let sz: u32 = read_u32_lsb_msb(sec, 80u64, it.strict_both_endian)?
+        .Some(.Partition {
+            part: PartitionDescriptorView {
+                lba: cur_lba,
+                sector: sec,
+                partition_location: loc,
+                partition_size: sz,
+            },
+        })
+    } else if ty == VD_TYPE_TERMINATOR {
+        it.done = true
+        .Some(.Terminator { lba: cur_lba })
+    } else {
+        .Some(.Unknown { lba: cur_lba, raw_type: ty })
+    }
+}
+
+priv fn check_vd_magic_and_version(sec: [u8], lba: u64) -> () fails { IsoError } {
+    if sec[1u64] != VD_STANDARD_ID[0u64]
+        || sec[2u64] != VD_STANDARD_ID[1u64]
+        || sec[3u64] != VD_STANDARD_ID[2u64]
+        || sec[4u64] != VD_STANDARD_ID[3u64]
+        || sec[5u64] != VD_STANDARD_ID[4u64] {
+        fail .InvalidMagic { lba: lba }
+    }
+    if sec[6u64] != VD_VERSION {
+        fail .InvalidDescriptorVersion { lba: lba, version: sec[6u64] }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Zero-Alloc ISO 9660 Image Handle (`Iso9660View`)
+// ---------------------------------------------------------------------------
+
+/// Configuration flags for `Iso9660View.parse_with`.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Enforce LSB == MSB consistency on all both-endian 16-bit and 32-bit fields.
+    pub strict_both_endian: bool
+    /// Require `logical_block_size == 2048` (ECMA-119 standard optical sector size).
+    pub require_block_size_2048: bool
+}
+
+/// Standard lenient options (matching Linux kernel & `iso9660 0.1.1`): reads LSB of
+/// both-endian values and requires `logical_block_size == 2048`.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        strict_both_endian: false,
+        require_block_size_2048: true,
+    }
+}
+
+/// Strict options enforcing both-endian LSB == MSB equality and `logical_block_size == 2048`.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        strict_both_endian: true,
+        require_block_size_2048: true,
+    }
+}
+
+/// Zero-allocation, `@derive(Copy)` handle over an in-memory ISO 9660 / Joliet / Rock Ridge image.
+@derive(Copy)
+pub struct Iso9660View {
+    pub data: [u8]
+    pub primary: VolumeDescriptorView
+    pub joliet: Option<VolumeDescriptorView>
+    pub boot_record_lba: Option<u64>
+    pub descriptor_count: u32
+    pub strict_both_endian: bool
+    pub rock_ridge_detected: bool
+    pub susp_skip_bytes: u8
+}
+
+/// Parse an ISO 9660 image using default options (`0` heap allocations).
+pub fn Iso9660View.parse(data: [u8]) -> Iso9660View fails { IsoError } {
+    Iso9660View.parse_with(data, ParseOptions.default())?
+}
+
+/// Parse an ISO 9660 image with strict both-endian LSB == MSB validation (`0` heap allocations).
+pub fn Iso9660View.parse_strict(data: [u8]) -> Iso9660View fails { IsoError } {
+    Iso9660View.parse_with(data, ParseOptions.strict())?
+}
+
+/// Parse an ISO 9660 image with custom `ParseOptions` (`0` heap allocations).
+pub fn Iso9660View.parse_with(data: [u8], opts: ParseOptions) -> Iso9660View fails { IsoError } {
+    if data.len() < SYSTEM_AREA_BYTES + SECTOR_SIZE {
+        fail .Truncated { needed: SYSTEM_AREA_BYTES + SECTOR_SIZE, available: data.len() }
+    }
+    let primary_opt: Option<VolumeDescriptorView> = .None
+    let joliet_opt: Option<VolumeDescriptorView> = .None
+    let boot_lba: Option<u64> = .None
+    let count: u32 = 0u32
+    let saw_terminator: bool = false
+    let lba: u64 = SYSTEM_AREA_SECTORS
+
+    while lba - SYSTEM_AREA_SECTORS < MAX_VD_SECTORS {
+        let off: u64 = checked_mul_u64(lba, SECTOR_SIZE)?
+        let end: u64 = checked_add_u64(off, SECTOR_SIZE)?
+        if end > data.len() {
+            fail .Truncated { needed: end, available: data.len() }
+        }
+        let sec: [u8] = data[off..end]
+        check_vd_magic_and_version(sec, lba)?
+        count += 1u32
+        let ty: u8 = sec[0u64]
+        if ty == VD_TYPE_PRIMARY {
+            let vd: VolumeDescriptorView = VolumeDescriptorView.parse_sector(sec, lba, opts.strict_both_endian)?
+            if opts.require_block_size_2048 && vd.logical_block_size != 2048u16 {
+                fail .UnsupportedBlockSize { block_size: vd.logical_block_size }
+            }
+            if vd.logical_block_size == 0u16 {
+                fail .UnsupportedBlockSize { block_size: 0u16 }
+            }
+            primary_opt = .Some(vd)
+        } else if ty == VD_TYPE_SUPPLEMENTARY {
+            let vd: VolumeDescriptorView = VolumeDescriptorView.parse_sector(sec, lba, opts.strict_both_endian)?
+            if vd.joliet_level.is_joliet() {
+                let valid_bs: bool = (!opts.require_block_size_2048 && vd.logical_block_size > 0u16)
+                    || vd.logical_block_size == 2048u16
+                if valid_bs {
+                    let replace: bool = match joliet_opt {
+                        .None => true,
+                        .Some(cur) => vd.joliet_level.rank() > cur.joliet_level.rank(),
+                    }
+                    if replace {
+                        joliet_opt = .Some(vd)
+                    }
+                }
+            }
+        } else if ty == VD_TYPE_BOOT_RECORD {
+            if boot_lba is .None {
+                boot_lba = .Some(lba)
+            }
+        } else if ty == VD_TYPE_TERMINATOR {
+            saw_terminator = true
+            break
+        }
+        lba += 1u64
+    }
+
+    if !saw_terminator {
+        fail .MissingTerminator
+    }
+    let .Some(primary) = primary_opt else {
+        fail .MissingPrimaryVolumeDescriptor
+    }
+
+    // Probe root `.` entry for SUSP `SP` indicator (Rock Ridge detection) without allocating.
+    let rr_detected: bool = false
+    let skip_bytes: u8 = 0u8
+    let bs: u64 = primary.logical_block_size.to_u64()
+    if probe_susp_sp(data, primary.root_record, bs, opts.strict_both_endian) is .Some(sp) {
+        rr_detected = true
+        skip_bytes = sp.bytes_skipped
+    }
+
+    Iso9660View {
+        data: data,
+        primary: primary,
+        joliet: joliet_opt,
+        boot_record_lba: boot_lba,
+        descriptor_count: count,
+        strict_both_endian: opts.strict_both_endian,
+        rock_ridge_detected: rr_detected,
+        susp_skip_bytes: skip_bytes,
+    }
+}
+
+priv fn probe_susp_sp(
+    data: [u8],
+    root_rec: DirRecordView,
+    bs: u64,
+    strict_both_endian: bool,
+) -> Option<SuspSpInfo> {
+    {
+        let rit: DirEntryIter = DirEntryIter.from_dir(data, root_rec, bs, strict_both_endian)?
+        let dot_opt: Option<DirRecordView> = rit.next()?
+        let .Some(dot_rec) = dot_opt else { return .None }
+        let sit: SuspIter = SuspIter.new(data, dot_rec, 0u8, bs, strict_both_endian)
+        let first_su: Option<SuspEntryView> = sit.next()?
+        let .Some(su_entry) = first_su else { return .None }
+        su_entry.as_sp()
+    } catch {
+        IsoError.Truncated { .. }
+        | IsoError.IntegerOverflow
+        | IsoError.InvalidMagic { .. }
+        | IsoError.InvalidDescriptorVersion { .. }
+        | IsoError.MissingPrimaryVolumeDescriptor
+        | IsoError.MissingTerminator
+        | IsoError.UnsupportedBlockSize { .. }
+        | IsoError.BothEndianMismatch16 { .. }
+        | IsoError.BothEndianMismatch32 { .. }
+        | IsoError.InvalidDirRecordLength { .. }
+        | IsoError.InvalidIdentifierLength { .. }
+        | IsoError.InvalidDateTime
+        | IsoError.ExtentOutOfBounds { .. }
+        | IsoError.InvalidPathTable { .. }
+        | IsoError.InvalidSuspEntry { .. }
+        | IsoError.SuspContinuationLoop { .. }
+        | IsoError.PathTooDeep { .. }
+        | IsoError.NotADirectory
+        | IsoError.NotAFile
+        | IsoError.BufferTooSmall { .. }
+        | IsoError.InvalidUtf16
+        | IsoError.MultiExtentInvalid { .. }
+        | IsoError.InvalidWriterInput => .None,
+    }
+}
+
+@inline(always)
+pub fn Iso9660View.block_size(v: Iso9660View) -> u16 {
+    v.primary.logical_block_size
+}
+
+@inline(always)
+pub fn Iso9660View.has_joliet(v: Iso9660View) -> bool {
+    v.joliet is .Some(_)
+}
+
+@inline(always)
+pub fn Iso9660View.joliet_level(v: Iso9660View) -> JolietLevel {
+    match v.joliet {
+        .Some(j) => j.joliet_level,
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn Iso9660View.has_rock_ridge(v: Iso9660View) -> bool {
+    v.rock_ridge_detected
+}
+
+@inline(always)
+pub fn Iso9660View.root(v: Iso9660View) -> DirRecordView {
+    v.primary.root_record
+}
+
+@inline(always)
+pub fn Iso9660View.joliet_root(v: Iso9660View) -> Option<DirRecordView> {
+    match v.joliet {
+        .Some(j) => .Some(j.root_record),
+        .None => .None,
+    }
+}
+
+/// Return a zero-copy iterator over all Volume Descriptors in this image.
+pub fn Iso9660View.volume_descriptors(v: Iso9660View) -> VolumeDescriptorIter {
+    VolumeDescriptorIter.new(v.data, v.strict_both_endian)
+}
+
+/// Return a zero-copy slice of logical sector `lba` (`block_size` bytes).
+pub fn Iso9660View.sector(v: Iso9660View, lba: u64) -> [u8] from { v } fails { IsoError } {
+    let bs: u64 = v.primary.logical_block_size.to_u64()
+    let off: u64 = checked_mul_u64(lba, bs)?
+    let end: u64 = checked_add_u64(off, bs)?
+    if end > v.data.len() {
+        fail .ExtentOutOfBounds { lba: lba, length: bs, image_len: v.data.len() }
+    }
+    v.data[off..end]
+}
+
+/// Iterate entries of directory `dir` (zero-alloc).
+pub fn Iso9660View.read_dir(v: Iso9660View, dir: DirRecordView) -> DirEntryIter from { v } fails { IsoError } {
+    DirEntryIter.from_dir(
+        v.data,
+        dir,
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+    )?
+}
+
+/// Iterate entries of the Primary Volume Descriptor root directory (zero-alloc).
+pub fn Iso9660View.read_root(v: Iso9660View) -> DirEntryIter fails { IsoError } {
+    v.read_dir(v.primary.root_record)?
+}
+
+/// Iterate entries of the Joliet Supplementary Volume Descriptor root directory if present.
+pub fn Iso9660View.read_joliet_root(v: Iso9660View) -> Option<DirEntryIter> fails { IsoError } {
+    match v.joliet {
+        .Some(j) => .Some(DirEntryIter.from_dir(
+            v.data,
+            j.root_record,
+            j.logical_block_size.to_u64(),
+            v.strict_both_endian,
+        )?),
+        .None => .None,
+    }
+}
+
+/// Zero-copy slice of a single-extent file's payload bytes.
+pub fn Iso9660View.read_file_slice(v: Iso9660View, rec: DirRecordView) -> [u8] from { v } fails { IsoError } {
+    if rec.is_dir() {
+        fail .NotAFile
+    }
+    let bs: u64 = v.primary.logical_block_size.to_u64()
+    let len: u64 = rec.data_len.to_u64()
+    if len == 0u64 {
+        return v.data[0u64..0u64]
+    }
+    let start: u64 = checked_mul_u64(rec.extent_lba.to_u64(), bs)?
+    let end: u64 = checked_add_u64(start, len)?
+    if end > v.data.len() {
+        fail .ExtentOutOfBounds {
+            lba: rec.extent_lba.to_u64(),
+            length: len,
+            image_len: v.data.len(),
+        }
+    }
+    v.data[start..end]
+}
+
+/// Iterate all extents of a regular file (handles both single-extent and multi-extent files).
+pub fn Iso9660View.file_extents(
+    v: Iso9660View,
+    parent: DirRecordView,
+    first: DirRecordView,
+) -> MultiExtentIter fails { IsoError } {
+    MultiExtentIter.new(
+        v.data,
+        parent,
+        first,
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+    )?
+}
+
+/// Compute total byte length across all extents of a single- or multi-extent file (zero-alloc).
+pub fn Iso9660View.file_total_size(
+    v: Iso9660View,
+    parent: DirRecordView,
+    first: DirRecordView,
+) -> u64 fails { IsoError } {
+    if !first.is_multi_extent() {
+        if first.is_dir() {
+            fail .NotAFile
+        }
+        return first.data_len.to_u64()
+    }
+    let it: MultiExtentIter = v.file_extents(parent, first)?
+    let total: u64 = 0u64
+    loop {
+        let .Some(ext) = it.next()? else { break }
+        total = checked_add_u64(total, ext.data.len())?
+    }
+    total
+}
+
+/// Copy all extents of a single- or multi-extent file into caller buffer `out` (zero-alloc).
+pub fn Iso9660View.read_multi_extent_into(
+    v: Iso9660View,
+    parent: DirRecordView,
+    first: DirRecordView,
+    mut out: [u8],
+) -> u64 fails { IsoError } {
+    let it: MultiExtentIter = v.file_extents(parent, first)?
+    let w: u64 = 0u64
+    let cap: u64 = out.len()
+    loop {
+        let .Some(ext) = it.next()? else { break }
+        let n: u64 = ext.data.len()
+        let next_w: u64 = checked_add_u64(w, n)?
+        if next_w > cap {
+            fail .BufferTooSmall { needed: next_w, available: cap }
+        }
+        let i: u64 = 0u64
+        while i < n {
+            out[w + i] = ext.data[i]
+            i += 1u64
+        }
+        w = next_w
+    }
+    w
+}
+
+/// Assemble all extents of a single- or multi-extent file into a new `Vec<u8>`.
+pub fn Iso9660View.read_multi_extent_vec(
+    v: Iso9660View,
+    parent: DirRecordView,
+    first: DirRecordView,
+) -> Vec<u8> fails { IsoError } {
+    let total: u64 = v.file_total_size(parent, first)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let it: MultiExtentIter = v.file_extents(parent, first)?
+    loop {
+        let .Some(ext) = it.next()? else { break }
+        out.push_bytes(ext.data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@inline(always)
+priv fn Iso9660View.effective_susp_skip(v: Iso9660View, rec: DirRecordView) -> u8 {
+    if rec.is_dot() && rec.extent_lba == v.primary.root_record.extent_lba {
+        0u8
+    } else {
+        v.susp_skip_bytes
+    }
+}
+
+/// Iterate SUSP / Rock Ridge entries for `rec`, transparently following `CE` continuations.
+pub fn Iso9660View.susp_entries(v: Iso9660View, rec: DirRecordView) -> SuspIter from { v, rec } {
+    SuspIter.new(
+        v.data,
+        rec,
+        v.effective_susp_skip(rec),
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+    )
+}
+
+/// Read Rock Ridge `NM` alternate POSIX name of `rec` into `out` (`0` heap allocs).
+pub fn Iso9660View.rockridge_name_into(
+    v: Iso9660View,
+    rec: DirRecordView,
+    mut out: [u8],
+) -> Option<u64> fails { IsoError } {
+    read_rockridge_name_into(
+        v.data,
+        rec,
+        v.effective_susp_skip(rec),
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+        mut out,
+    )?
+}
+
+/// Read Rock Ridge `SL` symbolic link target of `rec` into `out` (`0` heap allocs).
+pub fn Iso9660View.rockridge_symlink_into(
+    v: Iso9660View,
+    rec: DirRecordView,
+    mut out: [u8],
+) -> Option<u64> fails { IsoError } {
+    read_rockridge_symlink_into(
+        v.data,
+        rec,
+        v.effective_susp_skip(rec),
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+        mut out,
+    )?
+}
+
+/// Read Rock Ridge `PX` POSIX attributes of `rec` (`0` heap allocs).
+pub fn Iso9660View.rockridge_px(v: Iso9660View, rec: DirRecordView) -> Option<PosixAttr> fails { IsoError } {
+    read_rockridge_px(
+        v.data,
+        rec,
+        v.effective_susp_skip(rec),
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+    )?
+}
+
+/// Read Rock Ridge `TF` timestamps of `rec` (`0` heap allocs).
+pub fn Iso9660View.rockridge_tf(v: Iso9660View, rec: DirRecordView) -> Option<RockRidgeTimestamps> fails { IsoError } {
+    read_rockridge_tf(
+        v.data,
+        rec,
+        v.effective_susp_skip(rec),
+        v.primary.logical_block_size.to_u64(),
+        v.strict_both_endian,
+    )?
+}
+
+/// Iterate the Primary Volume Descriptor Type L (little-endian) Path Table.
+pub fn Iso9660View.path_table_l(v: Iso9660View) -> PathTableIter fails { IsoError } {
+    v.path_table_for_vd(v.primary, .TypeL)?
+}
+
+/// Iterate the Primary Volume Descriptor Type M (big-endian) Path Table.
+pub fn Iso9660View.path_table_m(v: Iso9660View) -> PathTableIter fails { IsoError } {
+    v.path_table_for_vd(v.primary, .TypeM)?
+}
+
+/// Iterate the Joliet SVD Type L Path Table if a Joliet SVD is present.
+pub fn Iso9660View.joliet_path_table_l(v: Iso9660View) -> Option<PathTableIter> fails { IsoError } {
+    match v.joliet {
+        .Some(j) => .Some(v.path_table_for_vd(j, .TypeL)?),
+        .None => .None,
+    }
+}
+
+/// Iterate the Joliet SVD Type M Path Table if a Joliet SVD is present.
+pub fn Iso9660View.joliet_path_table_m(v: Iso9660View) -> Option<PathTableIter> fails { IsoError } {
+    match v.joliet {
+        .Some(j) => .Some(v.path_table_for_vd(j, .TypeM)?),
+        .None => .None,
+    }
+}
+
+priv fn Iso9660View.path_table_for_vd(
+    v: Iso9660View,
+    vd: VolumeDescriptorView,
+    endian: PathTableEndian,
+) -> PathTableIter fails { IsoError } {
+    let lba: u64 = match endian {
+        .TypeL => vd.type_l_path_table.to_u64(),
+        .TypeM => vd.type_m_path_table.to_u64(),
+    }
+    let bs: u64 = vd.logical_block_size.to_u64()
+    let start: u64 = checked_mul_u64(lba, bs)?
+    let size: u64 = vd.path_table_size.to_u64()
+    let end: u64 = checked_add_u64(start, size)?
+    if end > v.data.len() {
+        fail .ExtentOutOfBounds { lba: lba, length: size, image_len: v.data.len() }
+    }
+    PathTableIter.new(v.data[start..end], endian)
+}
+
+/// Resolve a `/`-separated path from the Primary Volume Descriptor root (case-insensitive,
+/// ignores leading/trailing/repeated `/`, skips Associated files, `0` heap allocations).
+pub fn Iso9660View.lookup_path(v: Iso9660View, path: [u8]) -> Option<DirRecordView> from { v } fails { IsoError } {
+    v.lookup_path_with(path, LookupOptions.iso9660())?
+}
+
+/// Resolve a `/`-separated `str` path from the Primary Volume Descriptor root (`0` heap allocations).
+pub fn Iso9660View.lookup_path_str(v: Iso9660View, path: str) -> Option<DirRecordView> from { v } fails { IsoError } {
+    v.lookup_path_str_with(path, LookupOptions.iso9660())?
+}
+
+/// Resolve a `/`-separated `str` path with explicit `LookupOptions` (`0` heap allocations).
+pub fn Iso9660View.lookup_path_str_with(
+    v: Iso9660View,
+    path: str,
+    opts: LookupOptions,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    let use_joliet: bool = match opts.mode {
+        .Joliet => true,
+        .Iso9660 | .RockRidge => false,
+    }
+    let cur: DirRecordView = if use_joliet {
+        let .Some(j) = v.joliet else { return .None }
+        j.root_record
+    } else {
+        v.primary.root_record
+    }
+    let bs: u64 = if use_joliet {
+        let .Some(j) = v.joliet else { return .None }
+        j.logical_block_size.to_u64()
+    } else {
+        v.primary.logical_block_size.to_u64()
+    }
+
+    let pos: u64 = 0u64
+    let n: u64 = path.len()
+    let depth: u64 = 0u64
+
+    while pos < n {
+        while pos < n && path.byte(pos) == 0x2Fu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let seg_start: u64 = pos
+        while pos < n && path.byte(pos) != 0x2Fu8 {
+            pos += 1u64
+        }
+        let seg_end: u64 = pos
+
+        if depth >= MAX_PATH_DEPTH {
+            fail .PathTooDeep { depth: depth }
+        }
+        if !cur.is_dir() {
+            return .None
+        }
+
+        let found_opt: Option<DirRecordView> = v.find_in_dir_extent_str(
+            cur.extent_lba,
+            cur.data_len,
+            path,
+            seg_start,
+            seg_end,
+            bs,
+            opts,
+        )?
+        let .Some(next_rec) = found_opt else { return .None }
+        cur = next_rec
+        depth += 1u64
+    }
+
+    .Some(cur)
+}
+
+priv fn slice_eq_str_range(a: [u8], s: str, start: u64, end: u64, case_insensitive: bool) -> bool {
+    let slen: u64 = end - start
+    if a.len() != slen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < slen {
+        let ba: u8 = a[i]
+        let bs: u8 = s.byte(start + i)
+        if case_insensitive {
+            if ascii_to_lower(ba) != ascii_to_lower(bs) {
+                return false
+            }
+        } else {
+            if ba != bs {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn Iso9660View.find_in_dir_extent_str(
+    v: Iso9660View,
+    dir_lba: u32,
+    dir_len: u32,
+    path: str,
+    seg_start: u64,
+    seg_end: u64,
+    block_size: u64,
+    opts: LookupOptions,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    if block_size == 0u64 {
+        fail .UnsupportedBlockSize { block_size: 0u16 }
+    }
+    let start_offset: u64 = checked_mul_u64(dir_lba.to_u64(), block_size)?
+    let total_len: u64 = dir_len.to_u64()
+    let end_offset: u64 = checked_add_u64(start_offset, total_len)?
+    if end_offset > v.data.len() {
+        fail .ExtentOutOfBounds {
+            lba: dir_lba.to_u64(),
+            length: total_len,
+            image_len: v.data.len(),
+        }
+    }
+
+    let use_rockridge: bool = match opts.mode {
+        .RockRidge => true,
+        .Iso9660 | .Joliet => false,
+    }
+    let use_joliet: bool = match opts.mode {
+        .Joliet => true,
+        .Iso9660 | .RockRidge => false,
+    }
+    let pos: u64 = 0u64
+    let name_buf: [u8; 384] = [0u8; 384]
+    while pos < total_len {
+        let in_sector: u64 = pos % block_size
+        let rem_sector: u64 = block_size - in_sector
+        let rem_total: u64 = total_len - pos
+        let max_rec: u64 = if rem_sector < rem_total { rem_sector } else { rem_total }
+        if max_rec < MIN_DIR_RECORD_LEN {
+            pos = checked_add_u64(pos, rem_sector)?
+            continue
+        }
+        let abs_off: u64 = start_offset + pos
+        if v.data[abs_off] == 0u8 {
+            pos = checked_add_u64(pos, rem_sector)?
+            continue
+        }
+        let rec: DirRecordView = DirRecordView.parse_bounded(
+            v.data,
+            abs_off,
+            max_rec,
+            pos,
+            v.strict_both_endian,
+        )?
+        pos += rec.record_len.to_u64()
+
+        if rec.is_associated() {
+            continue
+        }
+        if use_rockridge {
+            if v.rockridge_name_into(rec, mut name_buf)? is .Some(nlen) {
+                if slice_eq_str_range(name_buf[0u64..nlen], path, seg_start, seg_end, opts.case_insensitive) {
+                    return .Some(rec)
+                }
+                continue
+            }
+        }
+        let nlen: u64 = rec.name_utf8_into(use_joliet, mut name_buf)?
+        if slice_eq_str_range(name_buf[0u64..nlen], path, seg_start, seg_end, opts.case_insensitive) {
+            return .Some(rec)
+        }
+    }
+    .None
+}
+
+/// Resolve a `/`-separated path using the Joliet SVD tree if present (zero-alloc).
+pub fn Iso9660View.lookup_path_joliet(
+    v: Iso9660View,
+    path: [u8],
+    case_insensitive: bool,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    if v.joliet is .None {
+        return .None
+    }
+    v.lookup_path_with(path, LookupOptions.joliet(case_insensitive))?
+}
+
+/// Resolve a `/`-separated path matching Rock Ridge `NM` POSIX names first (falling back to ISO-9660).
+pub fn Iso9660View.lookup_path_rockridge(
+    v: Iso9660View,
+    path: [u8],
+    case_insensitive: bool,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    v.lookup_path_with(path, LookupOptions.rockridge(case_insensitive))?
+}
+
+/// Resolve a `/`-separated path with full mode control (`LookupOptions`).
+/// Completely zero-allocation (`@budget(max_heap_allocs: 0)` safe).
+pub fn Iso9660View.lookup_path_with(
+    v: Iso9660View,
+    path: [u8],
+    opts: LookupOptions,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    let use_joliet: bool = match opts.mode {
+        .Joliet => true,
+        .Iso9660 | .RockRidge => false,
+    }
+    let cur: DirRecordView = if use_joliet {
+        let .Some(j) = v.joliet else { return .None }
+        j.root_record
+    } else {
+        v.primary.root_record
+    }
+    let bs: u64 = if use_joliet {
+        let .Some(j) = v.joliet else { return .None }
+        j.logical_block_size.to_u64()
+    } else {
+        v.primary.logical_block_size.to_u64()
+    }
+
+    let pos: u64 = 0u64
+    let n: u64 = path.len()
+    let depth: u64 = 0u64
+
+    while pos < n {
+        while pos < n && path[pos] == 0x2Fu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let seg_start: u64 = pos
+        while pos < n && path[pos] != 0x2Fu8 {
+            pos += 1u64
+        }
+        let seg: [u8] = path[seg_start..pos]
+
+        if depth >= MAX_PATH_DEPTH {
+            fail .PathTooDeep { depth: depth }
+        }
+        if !cur.is_dir() {
+            return .None
+        }
+
+        let found_opt: Option<DirRecordView> = v.find_in_dir_extent(
+            cur.extent_lba,
+            cur.data_len,
+            seg,
+            bs,
+            opts,
+        )?
+        let .Some(next_rec) = found_opt else { return .None }
+        cur = next_rec
+        depth += 1u64
+    }
+
+    .Some(cur)
+}
+
+/// Find a direct child matching `segment` inside directory extent `(dir_lba, dir_len)` (`0` heap allocs).
+priv fn Iso9660View.find_in_dir_extent(
+    v: Iso9660View,
+    dir_lba: u32,
+    dir_len: u32,
+    segment: [u8],
+    block_size: u64,
+    opts: LookupOptions,
+) -> Option<DirRecordView> from { v } fails { IsoError } {
+    if block_size == 0u64 {
+        fail .UnsupportedBlockSize { block_size: 0u16 }
+    }
+    let start_offset: u64 = checked_mul_u64(dir_lba.to_u64(), block_size)?
+    let total_len: u64 = dir_len.to_u64()
+    let end_offset: u64 = checked_add_u64(start_offset, total_len)?
+    if end_offset > v.data.len() {
+        fail .ExtentOutOfBounds {
+            lba: dir_lba.to_u64(),
+            length: total_len,
+            image_len: v.data.len(),
+        }
+    }
+
+    let use_rockridge: bool = match opts.mode {
+        .RockRidge => true,
+        .Iso9660 | .Joliet => false,
+    }
+    let pos: u64 = 0u64
+    let nm_buf: [u8; 256] = [0u8; 256]
+    while pos < total_len {
+        let in_sector: u64 = pos % block_size
+        let rem_sector: u64 = block_size - in_sector
+        let rem_total: u64 = total_len - pos
+        let max_rec: u64 = if rem_sector < rem_total { rem_sector } else { rem_total }
+        if max_rec < MIN_DIR_RECORD_LEN {
+            pos = checked_add_u64(pos, rem_sector)?
+            continue
+        }
+        let abs_off: u64 = start_offset + pos
+        if v.data[abs_off] == 0u8 {
+            pos = checked_add_u64(pos, rem_sector)?
+            continue
+        }
+        let rec: DirRecordView = DirRecordView.parse_bounded(
+            v.data,
+            abs_off,
+            max_rec,
+            pos,
+            v.strict_both_endian,
+        )?
+        pos += rec.record_len.to_u64()
+
+        if rec.is_associated() {
+            continue
+        }
+        if use_rockridge {
+            if v.rockridge_name_into(rec, mut nm_buf)? is .Some(nlen) {
+                let rname: [u8] = nm_buf[0u64..nlen]
+                let matched: bool = if opts.case_insensitive {
+                    slice_eq_ascii_ignore_case(rname, segment)
+                } else {
+                    slice_eq(rname, segment)
+                }
+                if matched {
+                    return .Some(rec)
+                }
+                continue
+            }
+        }
+        if rec.matches_name(segment, opts) {
+            return .Some(rec)
+        }
+    }
+    .None
+}

@@ -1,0 +1,636 @@
+/// Zero-allocation IEEE P1281 SUSP v1.12 & IEEE P1282 Rock Ridge Interchange Protocol
+/// (RRIP v1.12) System Use Area parser: `SP`, `CE` (continuation areas with cycle guard),
+/// `ST`, `ER`, `RR`, `NM` (alternate POSIX names), `PX` (POSIX mode/nlink/uid/gid/ino),
+/// `SL` (symbolic links), and `TF` (short 7B & long 17B timestamps).
+namespace iso9660
+
+// ---------------------------------------------------------------------------
+// SUSP / RRIP 2-Byte Entry Signatures
+// ---------------------------------------------------------------------------
+
+/// `SP` (0x53, 0x50): SUSP System Use Sharing Protocol Indicator.
+pub const SUSP_SIG_SP: u16 = 0x5350u16
+/// `CE` (0x43, 0x45): SUSP Continuation Area.
+pub const SUSP_SIG_CE: u16 = 0x4345u16
+/// `PD` (0x50, 0x44): SUSP Padding Field.
+pub const SUSP_SIG_PD: u16 = 0x5044u16
+/// `ST` (0x53, 0x54): SUSP System Use Sharing Protocol Terminator.
+pub const SUSP_SIG_ST: u16 = 0x5354u16
+/// `ER` (0x45, 0x52): SUSP Extensions Reference.
+pub const SUSP_SIG_ER: u16 = 0x4552u16
+/// `RR` (0x52, 0x52): RRIP v1.09 Extensions-In-Use bitmask.
+pub const RRIP_SIG_RR: u16 = 0x5252u16
+/// `PX` (0x50, 0x58): RRIP POSIX File Attributes.
+pub const RRIP_SIG_PX: u16 = 0x5058u16
+/// `PN` (0x50, 0x4E): RRIP POSIX Device Numbers.
+pub const RRIP_SIG_PN: u16 = 0x504Eu16
+/// `SL` (0x53, 0x4C): RRIP Symbolic Link.
+pub const RRIP_SIG_SL: u16 = 0x534Cu16
+/// `NM` (0x4E, 0x4D): RRIP Alternate Name.
+pub const RRIP_SIG_NM: u16 = 0x4E4Du16
+/// `CL` (0x43, 0x4C): RRIP Child Link (deep directory relocation).
+pub const RRIP_SIG_CL: u16 = 0x434Cu16
+/// `PL` (0x50, 0x4C): RRIP Parent Link.
+pub const RRIP_SIG_PL: u16 = 0x504Cu16
+/// `RE` (0x52, 0x45): RRIP Relocated Directory Marker.
+pub const RRIP_SIG_RE: u16 = 0x5245u16
+/// `TF` (0x54, 0x46): RRIP Timestamps.
+pub const RRIP_SIG_TF: u16 = 0x5446u16
+
+// NM flags (RRIP §4.1.4)
+pub const NM_FLAG_CONTINUE: u8 = 0x01u8
+pub const NM_FLAG_CURRENT: u8 = 0x02u8
+pub const NM_FLAG_PARENT: u8 = 0x04u8
+
+// SL flags & component flags (RRIP §4.1.3)
+pub const SL_FLAG_CONTINUE: u8 = 0x01u8
+pub const SL_COMP_CONTINUE: u8 = 0x01u8
+pub const SL_COMP_CURRENT: u8 = 0x02u8
+pub const SL_COMP_PARENT: u8 = 0x04u8
+pub const SL_COMP_ROOT: u8 = 0x08u8
+
+// TF flags (RRIP §4.1.6)
+pub const TF_FLAG_CREATION: u8 = 0x01u8
+pub const TF_FLAG_MODIFY: u8 = 0x02u8
+pub const TF_FLAG_ACCESS: u8 = 0x04u8
+pub const TF_FLAG_ATTRIBUTES: u8 = 0x08u8
+pub const TF_FLAG_BACKUP: u8 = 0x10u8
+pub const TF_FLAG_EXPIRATION: u8 = 0x20u8
+pub const TF_FLAG_EFFECTIVE: u8 = 0x40u8
+pub const TF_FLAG_LONG_FORM: u8 = 0x80u8
+
+// POSIX file type mode bits (for `PosixAttr.mode` and `Iso9660Writer`)
+pub const POSIX_S_IFMT: u32 = 0xF000u32
+pub const POSIX_S_IFDIR: u32 = 0x4000u32
+pub const POSIX_S_IFREG: u32 = 0x8000u32
+pub const POSIX_S_IFLNK: u32 = 0xA000u32
+
+// ---------------------------------------------------------------------------
+// Typed SUSP / RRIP Views
+// ---------------------------------------------------------------------------
+
+/// One raw System Use entry (`4`-byte header + `length - 4` payload bytes).
+@derive(Copy)
+pub struct SuspEntryView {
+    pub sig0: u8
+    pub sig1: u8
+    pub length: u8
+    pub version: u8
+    pub payload: [u8]
+}
+
+/// Decoded SUSP `SP` indicator payload.
+@derive(Copy, Eq, Show)
+pub struct SuspSpInfo {
+    pub bytes_skipped: u8
+}
+
+/// Decoded SUSP `CE` continuation pointer.
+@derive(Copy, Eq, Show)
+pub struct SuspCeInfo {
+    pub block_lba: u32
+    pub offset: u32
+    pub length: u32
+}
+
+/// Decoded Rock Ridge `PX` POSIX file attributes.
+@derive(Copy, Eq, Show)
+pub struct PosixAttr {
+    pub mode: u32
+    pub nlink: u32
+    pub uid: u32
+    pub gid: u32
+    pub ino: Option<u32>
+}
+
+/// One `NM` chunk inside a directory record's SUSP entries.
+@derive(Copy)
+pub struct RockRidgeNmChunk {
+    pub flags: u8
+    pub name_bytes: [u8]
+}
+
+/// Unified Rock Ridge `TF` timestamp value (short 7-byte or long 17-byte).
+@derive(Copy, Eq, Show)
+pub enum RockRidgeTime {
+    Short { pub dt: RecordingDateTime }
+    Long { pub dt: DecDateTime }
+}
+
+/// Parsed Rock Ridge `TF` timestamp set.
+@derive(Copy, Eq, Show)
+pub struct RockRidgeTimestamps {
+    pub long_form: bool
+    pub creation: Option<RockRidgeTime>
+    pub modify: Option<RockRidgeTime>
+    pub access: Option<RockRidgeTime>
+    pub attributes: Option<RockRidgeTime>
+    pub backup: Option<RockRidgeTime>
+    pub expiration: Option<RockRidgeTime>
+    pub effective: Option<RockRidgeTime>
+}
+
+/// Big-endian 16-bit signature `(sig0 << 8) | sig1`.
+@inline(always)
+pub fn SuspEntryView.signature(e: SuspEntryView) -> u16 {
+    (e.sig0.to_u16() << 8u16) | e.sig1.to_u16()
+}
+
+/// Decode `SP` (System Use Sharing Protocol Indicator) check bytes (`0xBE, 0xEF`) and `bytes_skipped`.
+pub fn SuspEntryView.as_sp(e: SuspEntryView) -> Option<SuspSpInfo> {
+    if e.signature() != SUSP_SIG_SP || e.payload.len() < 3u64 {
+        return .None
+    }
+    if e.payload[0u64] != 0xBEu8 || e.payload[1u64] != 0xEFu8 {
+        return .None
+    }
+    .Some(SuspSpInfo { bytes_skipped: e.payload[2u64] })
+}
+
+/// Decode `CE` (Continuation Area) location, byte offset inside sector, and length.
+pub fn SuspEntryView.as_ce(e: SuspEntryView, strict_both_endian: bool) -> Option<SuspCeInfo> fails { IsoError } {
+    if e.signature() != SUSP_SIG_CE {
+        return .None
+    }
+    if e.payload.len() < 24u64 {
+        fail .InvalidSuspEntry { offset: 0u64 }
+    }
+    let block_lba: u32 = read_u32_lsb_msb(e.payload, 0u64, strict_both_endian)?
+    let offset: u32 = read_u32_lsb_msb(e.payload, 8u64, strict_both_endian)?
+    let length: u32 = read_u32_lsb_msb(e.payload, 16u64, strict_both_endian)?
+    .Some(SuspCeInfo {
+        block_lba: block_lba,
+        offset: offset,
+        length: length,
+    })
+}
+
+/// Decode `PX` (POSIX File Attributes: `mode`, `nlink`, `uid`, `gid`, optional `ino`).
+pub fn SuspEntryView.as_px(e: SuspEntryView, strict_both_endian: bool) -> Option<PosixAttr> fails { IsoError } {
+    if e.signature() != RRIP_SIG_PX {
+        return .None
+    }
+    if e.payload.len() < 32u64 {
+        fail .InvalidSuspEntry { offset: 0u64 }
+    }
+    let mode: u32 = read_u32_lsb_msb(e.payload, 0u64, strict_both_endian)?
+    let nlink: u32 = read_u32_lsb_msb(e.payload, 8u64, strict_both_endian)?
+    let uid: u32 = read_u32_lsb_msb(e.payload, 16u64, strict_both_endian)?
+    let gid: u32 = read_u32_lsb_msb(e.payload, 24u64, strict_both_endian)?
+    let ino: Option<u32> = if e.payload.len() >= 40u64 {
+        .Some(read_u32_lsb_msb(e.payload, 32u64, strict_both_endian)?)
+    } else {
+        .None
+    }
+    .Some(PosixAttr {
+        mode: mode,
+        nlink: nlink,
+        uid: uid,
+        gid: gid,
+        ino: ino,
+    })
+}
+
+/// Decode `NM` (Alternate Name) chunk: flags byte + raw name bytes slice.
+pub fn SuspEntryView.as_nm(e: SuspEntryView) -> Option<RockRidgeNmChunk> {
+    if e.signature() != RRIP_SIG_NM || e.payload.len() < 1u64 {
+        return .None
+    }
+    .Some(RockRidgeNmChunk {
+        flags: e.payload[0u64],
+        name_bytes: e.payload[1u64..e.payload.len()],
+    })
+}
+
+/// Decode `TF` (Timestamps) entry (supports both 7-byte short form and 17-byte long form).
+pub fn SuspEntryView.as_tf(e: SuspEntryView) -> Option<RockRidgeTimestamps> fails { IsoError } {
+    if e.signature() != RRIP_SIG_TF || e.payload.len() < 1u64 {
+        return .None
+    }
+    let flags: u8 = e.payload[0u64]
+    let long_form: bool = (flags & TF_FLAG_LONG_FORM) != 0u8
+    let step: u64 = if long_form { 17u64 } else { 7u64 }
+    let pos: u64 = 1u64
+    let ts: RockRidgeTimestamps = RockRidgeTimestamps.empty(long_form)
+
+    if (flags & TF_FLAG_CREATION) != 0u8 {
+        ts.creation = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_MODIFY) != 0u8 {
+        ts.modify = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_ACCESS) != 0u8 {
+        ts.access = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_ATTRIBUTES) != 0u8 {
+        ts.attributes = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_BACKUP) != 0u8 {
+        ts.backup = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_EXPIRATION) != 0u8 {
+        ts.expiration = .Some(parse_rr_time(e.payload, pos, long_form)?)
+        pos += step
+    }
+    if (flags & TF_FLAG_EFFECTIVE) != 0u8 {
+        ts.effective = .Some(parse_rr_time(e.payload, pos, long_form)?)
+    }
+    .Some(ts)
+}
+
+@inline(always)
+pub fn PosixAttr.permissions(px: PosixAttr) -> u32 {
+    px.mode & 0x0FFFu32
+}
+
+@inline(always)
+pub fn PosixAttr.is_symlink(px: PosixAttr) -> bool {
+    (px.mode & POSIX_S_IFMT) == POSIX_S_IFLNK
+}
+
+@inline(always)
+pub fn PosixAttr.is_dir(px: PosixAttr) -> bool {
+    (px.mode & POSIX_S_IFMT) == POSIX_S_IFDIR
+}
+
+@inline(always)
+pub fn PosixAttr.is_regular_file(px: PosixAttr) -> bool {
+    (px.mode & POSIX_S_IFMT) == POSIX_S_IFREG
+}
+
+pub fn RockRidgeTimestamps.empty(long_form: bool) -> RockRidgeTimestamps {
+    RockRidgeTimestamps {
+        long_form: long_form,
+        creation: .None,
+        modify: .None,
+        access: .None,
+        attributes: .None,
+        backup: .None,
+        expiration: .None,
+        effective: .None,
+    }
+}
+
+priv fn parse_rr_time(buf: [u8], off: u64, long_form: bool) -> RockRidgeTime fails { IsoError } {
+    if long_form {
+        if checked_add_u64(off, 17u64)? > buf.len() {
+            fail .InvalidSuspEntry { offset: off }
+        }
+        .Long { dt: DecDateTime.parse(buf, off)? }
+    } else {
+        if checked_add_u64(off, 7u64)? > buf.len() {
+            fail .InvalidSuspEntry { offset: off }
+        }
+        .Short { dt: RecordingDateTime.parse(buf, off)? }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc SUSP / Rock Ridge Iterator with Transparent `CE` Continuation
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over all SUSP/RRIP entries of a `DirRecordView`,
+/// transparently following `CE` continuation sectors within the ISO image up to
+/// `MAX_SUSP_CONTINUATIONS` hops.
+@derive(Copy)
+pub struct SuspIter {
+    priv image: [u8]
+    priv inline_su: [u8]
+    priv in_continuation: bool
+    priv cont_start: u64
+    priv cont_len: u64
+    priv pos: u64
+    priv block_size: u64
+    priv strict_both_endian: bool
+    priv has_pending_ce: bool
+    priv pending_ce_lba: u32
+    priv pending_ce_off: u32
+    priv pending_ce_len: u32
+    priv ce_depth: u64
+    priv done: bool
+}
+
+/// Start iterating SUSP entries for `rec` inside `image`, skipping `skip_bytes` prefix bytes.
+pub fn SuspIter.new(
+    image: [u8],
+    rec: DirRecordView,
+    skip_bytes: u8,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> SuspIter {
+    let su: [u8] = rec.system_use
+    let skip: u64 = skip_bytes.to_u64()
+    let area: [u8] = if skip < su.len() {
+        su[skip..su.len()]
+    } else {
+        su[su.len()..su.len()]
+    }
+    SuspIter {
+        image: image,
+        inline_su: area,
+        in_continuation: false,
+        cont_start: 0u64,
+        cont_len: 0u64,
+        pos: 0u64,
+        block_size: block_size,
+        strict_both_endian: strict_both_endian,
+        has_pending_ce: false,
+        pending_ce_lba: 0u32,
+        pending_ce_off: 0u32,
+        pending_ce_len: 0u32,
+        ce_depth: 0u64,
+        done: false,
+    }
+}
+
+/// Follow a queued `CE` continuation area, guarding against cycles and out-of-bounds extents.
+priv fn SuspIter.switch_to_continuation(mut it: SuspIter) -> bool fails { IsoError } {
+    if !it.has_pending_ce {
+        it.done = true
+        return false
+    }
+    if it.ce_depth >= MAX_SUSP_CONTINUATIONS {
+        fail .SuspContinuationLoop { depth: it.ce_depth }
+    }
+    let lba_off: u64 = checked_mul_u64(it.pending_ce_lba.to_u64(), it.block_size)?
+    let start: u64 = checked_add_u64(lba_off, it.pending_ce_off.to_u64())?
+    let len: u64 = it.pending_ce_len.to_u64()
+    let end: u64 = checked_add_u64(start, len)?
+    if end > it.image.len() {
+        fail .ExtentOutOfBounds {
+            lba: it.pending_ce_lba.to_u64(),
+            length: checked_add_u64(it.pending_ce_off.to_u64(), len)?,
+            image_len: it.image.len(),
+        }
+    }
+    it.in_continuation = true
+    it.cont_start = start
+    it.cont_len = len
+    it.pos = 0u64
+    it.has_pending_ce = false
+    it.ce_depth += 1u64
+    true
+}
+
+/// Yield the next `SuspEntryView`, automatically following `CE` continuation areas.
+pub fn SuspIter.next(mut it: SuspIter) -> Option<SuspEntryView> fails { IsoError } {
+    while !it.done {
+        let cur_area: [u8] = if it.in_continuation {
+            it.image[it.cont_start..it.cont_start + it.cont_len]
+        } else {
+            it.inline_su
+        }
+        let n: u64 = cur_area.len()
+        if it.pos + 4u64 > n {
+            if it.switch_to_continuation()? {
+                continue
+            }
+            return .None
+        }
+        let sig0: u8 = cur_area[it.pos]
+        let sig1: u8 = cur_area[it.pos + 1u64]
+        let len_u8: u8 = cur_area[it.pos + 2u64]
+        let ver: u8 = cur_area[it.pos + 3u64]
+        if len_u8 == 0u8 && sig0 == 0u8 && sig1 == 0u8 {
+            if it.switch_to_continuation()? {
+                continue
+            }
+            return .None
+        }
+        let elen: u64 = len_u8.to_u64()
+        if elen < 4u64 || it.pos + elen > n {
+            fail .InvalidSuspEntry { offset: it.pos }
+        }
+        let payload: [u8] = cur_area[it.pos + 4u64..it.pos + elen]
+        it.pos += elen
+
+        let entry: SuspEntryView = SuspEntryView {
+            sig0: sig0,
+            sig1: sig1,
+            length: len_u8,
+            version: ver,
+            payload: payload,
+        }
+        let sig: u16 = entry.signature()
+        if sig == SUSP_SIG_ST {
+            if it.switch_to_continuation()? {
+                continue
+            }
+            return .None
+        }
+        if sig == SUSP_SIG_CE {
+            if entry.as_ce(it.strict_both_endian)? is .Some(ce) {
+                it.has_pending_ce = true
+                it.pending_ce_lba = ce.block_lba
+                it.pending_ce_off = ce.offset
+                it.pending_ce_len = ce.length
+            }
+        }
+        return .Some(entry)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc High-Level Rock Ridge Extractors
+// ---------------------------------------------------------------------------
+
+/// Extract the full Rock Ridge `NM` alternate POSIX name into `out` with **0 heap allocations**.
+/// Concatenates continued `NM` records across `CE` continuation sectors.
+/// Returns `.Some(bytes_written)` if at least one `NM` record was present, or `.None` otherwise.
+pub fn read_rockridge_name_into(
+    image: [u8],
+    rec: DirRecordView,
+    skip_bytes: u8,
+    block_size: u64,
+    strict_both_endian: bool,
+    mut out: [u8],
+) -> Option<u64> fails { IsoError } {
+    let it: SuspIter = SuspIter.new(image, rec, skip_bytes, block_size, strict_both_endian)
+    let found: bool = false
+    let w: u64 = 0u64
+    let cap: u64 = out.len()
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if entry.as_nm() is .Some(nm) {
+            found = true
+            if (nm.flags & NM_FLAG_CURRENT) != 0u8 {
+                if w + 1u64 > cap {
+                    fail .BufferTooSmall { needed: w + 1u64, available: cap }
+                }
+                out[w] = 0x2Eu8
+                w += 1u64
+            } else if (nm.flags & NM_FLAG_PARENT) != 0u8 {
+                if w + 2u64 > cap {
+                    fail .BufferTooSmall { needed: w + 2u64, available: cap }
+                }
+                out[w] = 0x2Eu8
+                out[w + 1u64] = 0x2Eu8
+                w += 2u64
+            } else {
+                let n: u64 = nm.name_bytes.len()
+                if checked_add_u64(w, n)? > cap {
+                    fail .BufferTooSmall { needed: w + n, available: cap }
+                }
+                let i: u64 = 0u64
+                while i < n {
+                    out[w + i] = nm.name_bytes[i]
+                    i += 1u64
+                }
+                w += n
+            }
+            if (nm.flags & NM_FLAG_CONTINUE) == 0u8 {
+                break
+            }
+        }
+    }
+    if found {
+        .Some(w)
+    } else {
+        .None
+    }
+}
+
+/// Extract the full Rock Ridge `SL` symbolic link target into `out` with **0 heap allocations**.
+/// Reconstructs `/` separators, `.`, `..`, root `/`, and continued multi-component paths across `CE`.
+pub fn read_rockridge_symlink_into(
+    image: [u8],
+    rec: DirRecordView,
+    skip_bytes: u8,
+    block_size: u64,
+    strict_both_endian: bool,
+    mut out: [u8],
+) -> Option<u64> fails { IsoError } {
+    let it: SuspIter = SuspIter.new(image, rec, skip_bytes, block_size, strict_both_endian)
+    let found: bool = false
+    let w: u64 = 0u64
+    let cap: u64 = out.len()
+    let need_sep: bool = false
+    let prev_continued: bool = false
+
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if entry.signature() != RRIP_SIG_SL {
+            continue
+        }
+        if entry.payload.len() < 1u64 {
+            fail .InvalidSuspEntry { offset: 0u64 }
+        }
+        found = true
+        let sl_flags: u8 = entry.payload[0u64]
+        let cpos: u64 = 1u64
+        let plen: u64 = entry.payload.len()
+
+        while cpos < plen {
+            if cpos + 2u64 > plen {
+                fail .InvalidSuspEntry { offset: cpos }
+            }
+            let cflags: u8 = entry.payload[cpos]
+            let clen: u64 = entry.payload[cpos + 1u64].to_u64()
+            cpos += 2u64
+            if cpos + clen > plen {
+                fail .InvalidSuspEntry { offset: cpos }
+            }
+            let cdata: [u8] = entry.payload[cpos..cpos + clen]
+            cpos += clen
+
+            if (cflags & SL_COMP_ROOT) != 0u8 {
+                if w + 1u64 > cap {
+                    fail .BufferTooSmall { needed: w + 1u64, available: cap }
+                }
+                out[w] = 0x2Fu8
+                w += 1u64
+                need_sep = false
+                prev_continued = false
+                continue
+            }
+
+            if need_sep && !prev_continued {
+                if w + 1u64 > cap {
+                    fail .BufferTooSmall { needed: w + 1u64, available: cap }
+                }
+                out[w] = 0x2Fu8
+                w += 1u64
+            }
+
+            if (cflags & SL_COMP_CURRENT) != 0u8 {
+                if w + 1u64 > cap {
+                    fail .BufferTooSmall { needed: w + 1u64, available: cap }
+                }
+                out[w] = 0x2Eu8
+                w += 1u64
+            } else if (cflags & SL_COMP_PARENT) != 0u8 {
+                if w + 2u64 > cap {
+                    fail .BufferTooSmall { needed: w + 2u64, available: cap }
+                }
+                out[w] = 0x2Eu8
+                out[w + 1u64] = 0x2Eu8
+                w += 2u64
+            } else {
+                if checked_add_u64(w, clen)? > cap {
+                    fail .BufferTooSmall { needed: w + clen, available: cap }
+                }
+                let i: u64 = 0u64
+                while i < clen {
+                    out[w + i] = cdata[i]
+                    i += 1u64
+                }
+                w += clen
+            }
+
+            prev_continued = (cflags & SL_COMP_CONTINUE) != 0u8
+            need_sep = !prev_continued
+        }
+
+        if (sl_flags & SL_FLAG_CONTINUE) == 0u8 {
+            break
+        }
+    }
+
+    if found {
+        .Some(w)
+    } else {
+        .None
+    }
+}
+
+/// Extract Rock Ridge `PX` POSIX attributes if present in `rec`'s SUSP/CE entries.
+pub fn read_rockridge_px(
+    image: [u8],
+    rec: DirRecordView,
+    skip_bytes: u8,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> Option<PosixAttr> fails { IsoError } {
+    let it: SuspIter = SuspIter.new(image, rec, skip_bytes, block_size, strict_both_endian)
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if entry.as_px(strict_both_endian)? is .Some(px) {
+            return .Some(px)
+        }
+    }
+    .None
+}
+
+/// Extract Rock Ridge `TF` timestamps if present in `rec`'s SUSP/CE entries.
+pub fn read_rockridge_tf(
+    image: [u8],
+    rec: DirRecordView,
+    skip_bytes: u8,
+    block_size: u64,
+    strict_both_endian: bool,
+) -> Option<RockRidgeTimestamps> fails { IsoError } {
+    let it: SuspIter = SuspIter.new(image, rec, skip_bytes, block_size, strict_both_endian)
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if entry.as_tf()? is .Some(tf) {
+            return .Some(tf)
+        }
+    }
+    .None
+}

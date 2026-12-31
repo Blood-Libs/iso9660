@@ -1,0 +1,604 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs covering `Iso9660View`,
+/// `DirEntryIter`, `lookup_path`, file reading, Path Tables, Joliet UTF-16BE decoding,
+/// Rock Ridge SUSP/RRIP (`SP`/`NM`/`PX`/`SL`/`CE`), and multi-extent streams, plus
+/// `std.Tape` round-trip property tests and zero-trap fuzzing on arbitrary/mutated bytes.
+namespace iso9660
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn walk_tree_zero_alloc(
+    view: Iso9660View,
+    dir: DirRecordView,
+    is_joliet: bool,
+    depth: u64,
+) -> u64 fails { IsoError } {
+    if depth > 16u64 {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    let it: DirEntryIter = view.read_dir(dir)?
+    let name_buf: [u8; 256] = [0u8; 256]
+    let rr_buf: [u8; 256] = [0u8; 256]
+    let sl_buf: [u8; 256] = [0u8; 256]
+
+    loop {
+        let .Some(rec) = it.next()? else { break }
+        let nlen: u64 = rec.name_utf8_into(is_joliet, mut name_buf)?
+        acc = acc + nlen + rec.extent_lba.to_u64() + rec.data_len.to_u64() + rec.file_version().to_u64()
+        let ni: u64 = 0u64
+        while ni < nlen {
+            acc = acc + name_buf[ni].to_u64()
+            ni += 1u64
+        }
+
+        if !is_joliet && view.has_rock_ridge() {
+            if view.rockridge_name_into(rec, mut rr_buf)? is .Some(rlen) {
+                acc = acc + rlen
+            }
+            if view.rockridge_px(rec)? is .Some(px) {
+                acc = acc + px.mode.to_u64() + px.uid.to_u64() + px.gid.to_u64()
+            }
+            if view.rockridge_symlink_into(rec, mut sl_buf)? is .Some(sllen) {
+                acc = acc + sllen
+            }
+        }
+
+        if rec.is_dir() {
+            if !rec.is_dot() && !rec.is_dotdot() {
+                acc = acc + walk_tree_zero_alloc(view, rec, is_joliet, depth + 1u64)?
+            }
+        } else {
+            let content: [u8] = view.read_file_slice(rec)?
+            let ci: u64 = 0u64
+            while ci < content.len() {
+                acc = acc + content[ci].to_u64()
+                ci += 1u64
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_iso_walk(
+    buf: [u8],
+    iso_path: [u8],
+    joliet_path: [u8],
+    rr_path: [u8],
+) -> u64 fails { IsoError } {
+    let view: Iso9660View = Iso9660View.parse_strict(buf)?
+    let acc: u64 = view.block_size().to_u64()
+        + view.primary.volume_space_size.to_u64()
+        + view.primary.volume_id().len()
+        + view.primary.publisher_id().len()
+
+    // VolumeDescriptorIter
+    let vdit: VolumeDescriptorIter = view.volume_descriptors()
+    loop {
+        let .Some(_) = vdit.next()? else { break }
+        acc += 1u64
+    }
+
+    // Primary Path Table L & M
+    let ptl: PathTableIter = view.path_table_l()?
+    loop {
+        let .Some(e) = ptl.next()? else { break }
+        acc = acc + e.extent_lba.to_u64() + e.parent_dir_number.to_u64()
+    }
+    let ptm: PathTableIter = view.path_table_m()?
+    loop {
+        let .Some(e) = ptm.next()? else { break }
+        acc = acc + e.extent_lba.to_u64()
+    }
+
+    // Full Primary directory tree walk (including Rock Ridge SUSP/RRIP)
+    acc = acc + walk_tree_zero_alloc(view, view.root(), false, 0u64)?
+
+    // Primary lookup_path + lookup_path_str
+    if view.lookup_path(iso_path)? is .Some(rec) {
+        acc = acc + view.read_file_slice(rec)?.len()
+    }
+    if view.lookup_path_str("/DOCS/SPEC.TXT")? is .Some(rec) {
+        acc = acc + view.read_file_slice(rec)?.len()
+    }
+
+    // Joliet full walk + lookup_path_joliet + volume_id_utf8_into
+    if view.joliet is .Some(jvd) {
+        let vid_buf: [u8; 64] = [0u8; 64]
+        acc = acc + jvd.volume_id_utf8_into(mut vid_buf)?
+        acc = acc + walk_tree_zero_alloc(view, jvd.root_record, true, 0u64)?
+        if view.lookup_path_joliet(joliet_path, false)? is .Some(jrec) {
+            acc = acc + view.read_file_slice(jrec)?.len()
+        }
+    }
+
+    // Rock Ridge path lookup
+    if view.has_rock_ridge() {
+        if view.lookup_path_rockridge(rr_path, false)? is .Some(rrec) {
+            acc = acc + view.read_file_slice(rrec)?.len()
+        }
+    }
+
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_multi_extent_check(buf: [u8], path: [u8]) -> u64 fails { IsoError } {
+    let view: Iso9660View = Iso9660View.parse_strict(buf)?
+    let first: DirRecordView = view.lookup_path(path)? ?? fail IsoError.NotAFile
+    let total: u64 = view.file_total_size(view.root(), first)?
+    let scratch: [u8; 4200] = [0u8; 4200]
+    let got: u64 = view.read_multi_extent_into(view.root(), first, mut scratch)?
+    let acc: u64 = total + got
+    let i: u64 = 0u64
+    while i < got {
+        acc = acc + scratch[i].to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+test "budget_zero_alloc_full_pvd_joliet_rockridge_walk" {
+    let cfg: Iso9660WriterConfig = Iso9660WriterConfig.new("ZeroAlloc Café")
+    cfg.publisher_id = "BLOOD_LIBS"
+    cfg.enable_joliet = true
+    cfg.enable_rock_ridge = true
+    let w: Iso9660Writer = Iso9660Writer.new(cfg)
+
+    w.add_file("docs/spec.txt", std.bytes.of_str("ECMA-119 zero alloc test").view_of())?
+    w.add_file_with_mode(
+        "src/Engine-Core.blood",
+        std.bytes.of_str("namespace engine\n").view_of(),
+        POSIX_S_IFREG | 0x1A4u32,
+        1000u32,
+        1000u32,
+    )?
+    w.add_file("Mídia/Áudio.bin", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    w.add_symlink("src/latest", "./Engine-Core.blood")?
+
+    let iso: Vec<u8> = w.finish()?
+    let p_iso: Vec<u8> = std.bytes.of_str("/docs/spec.txt")
+    let p_jol: Vec<u8> = std.bytes.of_str("/Mídia/Áudio.bin")
+    let p_rr: Vec<u8> = std.bytes.of_str("/src/Engine-Core.blood")
+
+    let score: u64 = zero_alloc_full_iso_walk(
+        iso.view_of(),
+        p_iso.view_of(),
+        p_jol.view_of(),
+        p_rr.view_of(),
+    )?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_multi_extent_read" {
+    let extra: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 * SECTOR_SIZE)
+    let i: u64 = 0u64
+    while i < SECTOR_SIZE {
+        extra.push_byte((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < SECTOR_SIZE {
+        extra.push_byte(((j * 3u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+
+    let root_dir: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_raw_dir_rec_prop(mut root_dir, 18u32, 2048u32, FLAG_DIRECTORY, [0x00u8])
+    push_raw_dir_rec_prop(mut root_dir, 18u32, 2048u32, FLAG_DIRECTORY, [0x01u8])
+    let name: Vec<u8> = std.bytes.of_str("SPLIT.DAT;1")
+    push_raw_dir_rec_prop(mut root_dir, 19u32, 2048u32, FLAG_MULTI_EXTENT, name.view_of())
+    push_raw_dir_rec_prop(mut root_dir, 20u32, 1024u32, 0u8, name.view_of())
+
+    let iso: Vec<u8> = build_minimal_iso_prop(root_dir.view_of(), extra.view_of())
+    let p: Vec<u8> = std.bytes.of_str("split.dat")
+    let score: u64 = zero_alloc_multi_extent_check(iso.view_of(), p.view_of())?
+    assert score > 6144u64
+}
+
+priv fn push_raw_dir_rec_prop(mut out: std.bytes.Bytes, lba: u32, len: u32, flags: u8, id: [u8]) {
+    let pad: u64 = if (id.len() & 1u64) == 0u64 { 1u64 } else { 0u64 }
+    let rec_len: u64 = 33u64 + id.len() + pad
+    out.push_byte(rec_len.to_u8())
+    out.push_byte(0u8)
+    out.push_u32_le(lba)
+    out.push_u32_be(lba)
+    out.push_u32_le(len)
+    out.push_u32_be(len)
+    out.push_byte(126u8)
+    out.push_byte(12u8)
+    out.push_byte(31u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(1u16)
+    out.push_u16_be(1u16)
+    out.push_byte(id.len().to_u8())
+    out.push_bytes(id)
+    if pad == 1u64 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn build_minimal_iso_prop(root_dir: [u8], extra: [u8]) -> Vec<u8> {
+    let extra_secs: u64 = div_ceil_u64(extra.len(), SECTOR_SIZE)
+    let total_secs: u64 = 19u64 + extra_secs
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_secs * SECTOR_SIZE)
+    let zi: u64 = 0u64
+    while zi < SYSTEM_AREA_BYTES {
+        out.push_byte(0u8)
+        zi += 1u64
+    }
+    let pvd_start: u64 = out.len()
+    out.push_byte(VD_TYPE_PRIMARY)
+    out.push_str("CD001")
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        out.push_byte(0x20u8)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        out.push_byte(0u8)
+        j += 1u64
+    }
+    out.push_u32_le(total_secs.to_u32())
+    out.push_u32_be(total_secs.to_u32())
+    let k: u64 = 0u64
+    while k < 32u64 {
+        out.push_byte(0u8)
+        k += 1u64
+    }
+    out.push_u16_le(1u16)
+    out.push_u16_be(1u16)
+    out.push_u16_le(1u16)
+    out.push_u16_be(1u16)
+    out.push_u16_le(2048u16)
+    out.push_u16_be(2048u16)
+    let p: u64 = 0u64
+    while p < 24u64 {
+        out.push_byte(0u8)
+        p += 1u64
+    }
+    out.push_byte(34u8)
+    out.push_byte(0u8)
+    out.push_u32_le(18u32)
+    out.push_u32_be(18u32)
+    out.push_u32_le(2048u32)
+    out.push_u32_be(2048u32)
+    out.push_byte(126u8)
+    out.push_byte(12u8)
+    out.push_byte(31u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(FLAG_DIRECTORY)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u16_le(1u16)
+    out.push_u16_be(1u16)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    let s: u64 = 0u64
+    while s < 623u64 {
+        out.push_byte(0x20u8)
+        s += 1u64
+    }
+    out.push_str("0000000000000000")
+    out.push_byte(0u8)
+    out.push_str("0000000000000000")
+    out.push_byte(0u8)
+    out.push_str("0000000000000000")
+    out.push_byte(0u8)
+    out.push_str("0000000000000000")
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    while out.len() - pvd_start < SECTOR_SIZE {
+        out.push_byte(0u8)
+    }
+    out.push_byte(VD_TYPE_TERMINATOR)
+    out.push_str("CD001")
+    out.push_byte(1u8)
+    let ti: u64 = 0u64
+    while ti < SECTOR_SIZE - 7u64 {
+        out.push_byte(0u8)
+        ti += 1u64
+    }
+    out.push_bytes(root_dir)
+    let rem: u64 = root_dir.len() % SECTOR_SIZE
+    if rem != 0u64 {
+        let pad: u64 = SECTOR_SIZE - rem
+        let pi: u64 = 0u64
+        while pi < pad {
+            out.push_byte(0u8)
+            pi += 1u64
+        }
+    }
+    out.push_bytes(extra)
+    let erem: u64 = extra.len() % SECTOR_SIZE
+    if erem != 0u64 {
+        let pad: u64 = SECTOR_SIZE - erem
+        let pi: u64 = 0u64
+        while pi < pad {
+            out.push_byte(0u8)
+            pi += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property-Based Round-Trip Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_iso9660_writer_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let dir_names: [str; 4] = ["alpha", "beta", "gamma", "delta"]
+    for _ in 0u64..8u64 {
+        let enable_joliet: bool = t.pick(2u64) == 0u64
+        let enable_rr: bool = t.pick(2u64) == 0u64
+
+        let cfg: Iso9660WriterConfig = Iso9660WriterConfig.new("PROP_VOL")
+        cfg.enable_joliet = enable_joliet
+        cfg.enable_rock_ridge = enable_rr
+        let w: Iso9660Writer = Iso9660Writer.new(cfg)
+
+        let n_files: u64 = 1u64 + t.pick(8u64)
+        let paths: Vec<str> = Vec.with_capacity<str>(n_files)
+        let contents: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n_files)
+
+        let fi: u64 = 0u64
+        while fi < n_files {
+            let d: str = dir_names[t.pick(4u64)]
+            let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+            pb.push_str(d)
+            pb.push_str("/file_")
+            pb.push_u64(fi)
+            pb.push_str(".bin")
+            let p: str = pb.to_str() catch { std.Malformed => "alpha/f.bin" }
+
+            let flen: u64 = t.pick(3000u64)
+            let body: Vec<u8> = Vec.with_capacity<u8>(flen)
+            let bi: u64 = 0u64
+            while bi < flen {
+                body.push(((bi * 17u64 + fi * 31u64) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+            w.add_file(p, body.view_of())?
+            paths.push(p)
+            contents.push(body)
+            fi += 1u64
+        }
+
+        let iso: Vec<u8> = w.finish()?
+        let view: Iso9660View = Iso9660View.parse_strict(iso.view_of())?
+        assert view.has_joliet() == enable_joliet
+        assert view.has_rock_ridge() == enable_rr
+
+        let ci: u64 = 0u64
+        while ci < n_files {
+            let p: str = paths[ci].clone()
+            let rec: DirRecordView = view.lookup_path_str(p)? ?? fail IsoError.NotAFile
+            assert slice_eq(view.read_file_slice(rec)?, contents[ci].view_of())
+
+            if enable_joliet {
+                let pb: Vec<u8> = std.bytes.of_str(p)
+                let jrec: DirRecordView = view.lookup_path_joliet(pb.view_of(), false)? ?? fail IsoError.NotAFile
+                assert slice_eq(view.read_file_slice(jrec)?, contents[ci].view_of())
+            }
+            if enable_rr {
+                let pb: Vec<u8> = std.bytes.of_str(p)
+                let rrec: DirRecordView = view.lookup_path_rockridge(pb.view_of(), false)? ?? fail IsoError.NotAFile
+                assert slice_eq(view.read_file_slice(rrec)?, contents[ci].view_of())
+            }
+            ci += 1u64
+        }
+
+        let p0: Vec<u8> = std.bytes.of_str(paths[0u64])
+        assert zero_alloc_full_iso_walk(iso.view_of(), p0.view_of(), p0.view_of(), p0.view_of())? > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing on Arbitrary & Mutated Bytes (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_iso(buf: [u8]) -> u64 {
+    {
+        let view: Iso9660View = Iso9660View.parse(buf)?
+        let acc: u64 = view.block_size().to_u64() + view.descriptor_count.to_u64()
+        let it: DirEntryIter = view.read_root()?
+        let seen: u64 = 0u64
+        let nbuf: [u8; 256] = [0u8; 256]
+        loop {
+            if seen >= 64u64 {
+                break
+            }
+            let .Some(rec) = it.next()? else { break }
+            seen += 1u64
+            let _ = rec.name_utf8_into(false, mut nbuf)?
+            let _ = view.rockridge_name_into(rec, mut nbuf)?
+            let _ = view.rockridge_px(rec)?
+            let _ = view.rockridge_symlink_into(rec, mut nbuf)?
+            let _ = view.rockridge_tf(rec)?
+            if rec.is_file() {
+                let sl: [u8] = view.read_file_slice(rec)?
+                acc = acc + sl.len()
+            }
+        }
+        let ptl: PathTableIter = view.path_table_l()?
+        let pt_seen: u64 = 0u64
+        loop {
+            if pt_seen >= 64u64 {
+                break
+            }
+            let .Some(pe) = ptl.next()? else { break }
+            pt_seen += 1u64
+            acc = acc + pe.extent_lba.to_u64()
+        }
+        if view.lookup_path_str("/a/b.txt")? is .Some(r) {
+            acc = acc + r.data_len.to_u64()
+        }
+        acc
+    } catch {
+        IsoError.Truncated { .. }
+        | IsoError.IntegerOverflow
+        | IsoError.InvalidMagic { .. }
+        | IsoError.InvalidDescriptorVersion { .. }
+        | IsoError.MissingPrimaryVolumeDescriptor
+        | IsoError.MissingTerminator
+        | IsoError.UnsupportedBlockSize { .. }
+        | IsoError.BothEndianMismatch16 { .. }
+        | IsoError.BothEndianMismatch32 { .. }
+        | IsoError.InvalidDirRecordLength { .. }
+        | IsoError.InvalidIdentifierLength { .. }
+        | IsoError.InvalidDateTime
+        | IsoError.ExtentOutOfBounds { .. }
+        | IsoError.InvalidPathTable { .. }
+        | IsoError.InvalidSuspEntry { .. }
+        | IsoError.SuspContinuationLoop { .. }
+        | IsoError.PathTooDeep { .. }
+        | IsoError.NotADirectory
+        | IsoError.NotAFile
+        | IsoError.BufferTooSmall { .. }
+        | IsoError.InvalidUtf16
+        | IsoError.MultiExtentInvalid { .. }
+        | IsoError.InvalidWriterInput => 0u64,
+    }
+}
+
+test "fuzz_iso9660_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cfg: Iso9660WriterConfig = Iso9660WriterConfig.new("FUZZ_BASE")
+    cfg.enable_joliet = true
+    cfg.enable_rock_ridge = true
+    let w: Iso9660Writer = Iso9660Writer.new(cfg)
+    w.add_file("a/b.txt", std.bytes.of_str("fuzz payload").view_of())?
+    w.add_symlink("a/lnk", "../a/b.txt")?
+    let base: Vec<u8> = w.finish()?
+
+    for _ in 0u64..24u64 {
+        // Pure random short buffers
+        let raw: Vec<u8> = draw_bytes(mut t, 256u64)
+        let _ = fuzz_try_iso(raw.view_of())
+
+        // Targeted mutations inside Volume Descriptors / Path Tables / Directories (offset >= 32768)
+        let mutated: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let active_len: u64 = mutated.len() - SYSTEM_AREA_BYTES
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = SYSTEM_AREA_BYTES + t.pick(active_len)
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc_len: u64 = SYSTEM_AREA_BYTES + t.pick(active_len + 1u64)
+        let _ = fuzz_try_iso(mutated.view_of()[0u64..trunc_len])
+    }
+}
+
+test "fuzz_utf16be_and_susp_parsers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let out: [u8; 256] = [0u8; 256]
+    let tested: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 128u64)
+        let _ = utf16be_to_utf8_into(raw.view_of(), mut out) catch {
+            IsoError.InvalidUtf16
+            | IsoError.BufferTooSmall { .. }
+            | IsoError.Truncated { .. }
+            | IsoError.IntegerOverflow
+            | IsoError.InvalidMagic { .. }
+            | IsoError.InvalidDescriptorVersion { .. }
+            | IsoError.MissingPrimaryVolumeDescriptor
+            | IsoError.MissingTerminator
+            | IsoError.UnsupportedBlockSize { .. }
+            | IsoError.BothEndianMismatch16 { .. }
+            | IsoError.BothEndianMismatch32 { .. }
+            | IsoError.InvalidDirRecordLength { .. }
+            | IsoError.InvalidIdentifierLength { .. }
+            | IsoError.InvalidDateTime
+            | IsoError.ExtentOutOfBounds { .. }
+            | IsoError.InvalidPathTable { .. }
+            | IsoError.InvalidSuspEntry { .. }
+            | IsoError.SuspContinuationLoop { .. }
+            | IsoError.PathTooDeep { .. }
+            | IsoError.NotADirectory
+            | IsoError.NotAFile
+            | IsoError.MultiExtentInvalid { .. }
+            | IsoError.InvalidWriterInput => 0u64,
+        }
+        let _ = DirRecordView.parse(raw.view_of(), 0u64, true) catch {
+            IsoError.Truncated { .. }
+            | IsoError.IntegerOverflow
+            | IsoError.InvalidDirRecordLength { .. }
+            | IsoError.InvalidIdentifierLength { .. }
+            | IsoError.BothEndianMismatch16 { .. }
+            | IsoError.BothEndianMismatch32 { .. }
+            | IsoError.InvalidMagic { .. }
+            | IsoError.InvalidDescriptorVersion { .. }
+            | IsoError.MissingPrimaryVolumeDescriptor
+            | IsoError.MissingTerminator
+            | IsoError.UnsupportedBlockSize { .. }
+            | IsoError.InvalidDateTime
+            | IsoError.ExtentOutOfBounds { .. }
+            | IsoError.InvalidPathTable { .. }
+            | IsoError.InvalidSuspEntry { .. }
+            | IsoError.SuspContinuationLoop { .. }
+            | IsoError.PathTooDeep { .. }
+            | IsoError.NotADirectory
+            | IsoError.NotAFile
+            | IsoError.BufferTooSmall { .. }
+            | IsoError.InvalidUtf16
+            | IsoError.MultiExtentInvalid { .. }
+            | IsoError.InvalidWriterInput => DirRecordView {
+                record_len: 0u8,
+                ext_attr_len: 0u8,
+                extent_lba: 0u32,
+                data_len: 0u32,
+                recording_time: RecordingDateTime {
+                    years_since_1900: 0u8,
+                    month: 0u8,
+                    day: 0u8,
+                    hour: 0u8,
+                    minute: 0u8,
+                    second: 0u8,
+                    tz_offset_15min: 0i8,
+                },
+                file_flags: 0u8,
+                file_unit_size: 0u8,
+                interleave_gap: 0u8,
+                vol_seq: 0u16,
+                raw_identifier: [],
+                system_use: [],
+                dir_offset: 0u64,
+            },
+        }
+        tested += 1u64
+    }
+    assert tested == 40u64
+}

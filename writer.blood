@@ -1,0 +1,1302 @@
+/// Canonical ISO 9660 / ECMA-119 (+ optional Microsoft Joliet UCS-2 Level 3 &
+/// IEEE P1281/P1282 Rock Ridge SUSP/RRIP `SP`, `NM`, `PX`, `SL`) image writer.
+///
+/// Emits complete, spec-compliant 2,048-byte sector-aligned disc images:
+/// - 32 KiB zero System Area (sectors `0..16`)
+/// - Primary Volume Descriptor (sector `16`) + optional Joliet SVD + Set Terminator
+/// - Breadth-first sorted Type L (LE) & Type M (BE) Path Tables (Primary + optional Joliet)
+/// - Sector-aligned directories (`.` / `..` + sorted children, zero-padded across 2,048B boundaries)
+/// - Sector-aligned regular file extents
+///
+/// All generated images are strictly valid under both `iso9660.Iso9660View.parse_strict`
+/// and upstream Rust `iso9660 0.1.1`.
+namespace iso9660
+
+/// Configuration for `Iso9660Writer`.
+pub struct Iso9660WriterConfig {
+    pub system_id: str
+    pub volume_id: str
+    pub volume_set_id: str
+    pub publisher_id: str
+    pub preparer_id: str
+    pub application_id: str
+    pub copyright_file_id: str
+    pub abstract_file_id: str
+    pub bibliographic_file_id: str
+    pub creation_time: DecDateTime
+    pub modification_time: DecDateTime
+    pub recording_time: RecordingDateTime
+    pub enable_joliet: bool
+    pub enable_rock_ridge: bool
+}
+
+/// Construct a default `Iso9660WriterConfig` for the given `volume_id`.
+pub fn Iso9660WriterConfig.new(volume_id: str) -> Iso9660WriterConfig {
+    Iso9660WriterConfig {
+        system_id: "LINUX",
+        volume_id: volume_id.clone(),
+        volume_set_id: "",
+        publisher_id: "",
+        preparer_id: "",
+        application_id: "BLOOD ISO9660 0.1.0",
+        copyright_file_id: "",
+        abstract_file_id: "",
+        bibliographic_file_id: "",
+        creation_time: DecDateTime.new(2026u16, 12u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0i8),
+        modification_time: DecDateTime.new(2026u16, 12u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0i8),
+        recording_time: RecordingDateTime {
+            years_since_1900: 126u8,
+            month: 12u8,
+            day: 31u8,
+            hour: 0u8,
+            minute: 0u8,
+            second: 0u8,
+            tz_offset_15min: 0i8,
+        },
+        enable_joliet: false,
+        enable_rock_ridge: false,
+    }
+}
+
+priv struct WriterDir {
+    priv name: str
+    priv iso_name: str
+    priv parent_idx: u64
+    priv mode: u32
+    priv uid: u32
+    priv gid: u32
+    priv subdirs: Vec<u64>
+    priv files: Vec<u64>
+    priv pvd_lba: u32
+    priv pvd_size: u32
+    priv joliet_lba: u32
+    priv joliet_size: u32
+    priv pt_num: u16
+}
+
+priv struct WriterFile {
+    priv name: str
+    priv iso_name: str
+    priv parent_idx: u64
+    priv data: Vec<u8>
+    priv is_symlink: bool
+    priv symlink_target: str
+    priv mode: u32
+    priv uid: u32
+    priv gid: u32
+    priv flags: u8
+    priv data_lba: u32
+}
+
+/// Canonical ISO 9660 / Joliet / Rock Ridge image builder.
+pub struct Iso9660Writer {
+    pub config: Iso9660WriterConfig
+    priv dirs: Vec<WriterDir>
+    priv files: Vec<WriterFile>
+}
+
+/// Create a new `Iso9660Writer` initialized with an empty root directory.
+pub fn Iso9660Writer.new(cfg: Iso9660WriterConfig) -> Iso9660Writer {
+    let dirs: Vec<WriterDir> = Vec.new<WriterDir>()
+    dirs.push(WriterDir {
+        name: "",
+        iso_name: "",
+        parent_idx: 0u64,
+        mode: POSIX_S_IFDIR | 0x1EDu32,
+        uid: 0u32,
+        gid: 0u32,
+        subdirs: Vec.new<u64>(),
+        files: Vec.new<u64>(),
+        pvd_lba: 0u32,
+        pvd_size: 0u32,
+        joliet_lba: 0u32,
+        joliet_size: 0u32,
+        pt_num: 1u16,
+    })
+    Iso9660Writer {
+        config: cfg.clone(),
+        dirs: dirs,
+        files: Vec.new<WriterFile>(),
+    }
+}
+
+/// Add a directory (and any missing parent directories) at `path`.
+pub fn Iso9660Writer.add_dir(mut w: Iso9660Writer, path: str) -> () fails { IsoError } {
+    let segs: Vec<str> = split_clean_path(path)?
+    if segs.is_empty() {
+        return ()
+    }
+    let _ = ensure_dir_chain(mut w, segs.view_of(), segs.len())?
+}
+
+/// Add a regular file at `path` with default POSIX mode `0o644`.
+pub fn Iso9660Writer.add_file(mut w: Iso9660Writer, path: str, content: [u8]) -> () fails { IsoError } {
+    w.add_file_with_mode(path, content, POSIX_S_IFREG | 0x1A4u32, 0u32, 0u32)?
+}
+
+/// Add a regular file at `path` with explicit Rock Ridge POSIX `mode`, `uid`, and `gid`.
+pub fn Iso9660Writer.add_file_with_mode(
+    mut w: Iso9660Writer,
+    path: str,
+    content: [u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> () fails { IsoError } {
+    let segs: Vec<str> = split_clean_path(path)?
+    if segs.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let parent_idx: u64 = ensure_dir_chain(mut w, segs.view_of(), segs.len() - 1u64)?
+    let fname: str = segs[segs.len() - 1u64].clone()
+    check_no_duplicate_child(w, parent_idx, fname)?
+    let iso_name: str = unique_iso_name(w, parent_idx, fname, false)?
+
+    let data_copy: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    let i: u64 = 0u64
+    while i < content.len() {
+        data_copy.push(content[i])
+        i += 1u64
+    }
+
+    let fidx: u64 = w.files.len()
+    w.files.push(WriterFile {
+        name: fname,
+        iso_name: iso_name,
+        parent_idx: parent_idx,
+        data: data_copy,
+        is_symlink: false,
+        symlink_target: "",
+        mode: mode,
+        uid: uid,
+        gid: gid,
+        flags: 0u8,
+        data_lba: 0u32,
+    })
+    w.dirs[parent_idx].files.push(fidx)
+}
+
+/// Add a Rock Ridge symbolic link at `path` pointing to `target`.
+pub fn Iso9660Writer.add_symlink(
+    mut w: Iso9660Writer,
+    path: str,
+    target: str,
+) -> () fails { IsoError } {
+    if target.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let segs: Vec<str> = split_clean_path(path)?
+    if segs.is_empty() {
+        fail .InvalidWriterInput
+    }
+    let parent_idx: u64 = ensure_dir_chain(mut w, segs.view_of(), segs.len() - 1u64)?
+    let fname: str = segs[segs.len() - 1u64].clone()
+    check_no_duplicate_child(w, parent_idx, fname)?
+    let iso_name: str = unique_iso_name(w, parent_idx, fname, false)?
+
+    let fidx: u64 = w.files.len()
+    w.files.push(WriterFile {
+        name: fname,
+        iso_name: iso_name,
+        parent_idx: parent_idx,
+        data: Vec.new<u8>(),
+        is_symlink: true,
+        symlink_target: target.clone(),
+        mode: POSIX_S_IFLNK | 0x1FFu32,
+        uid: 0u32,
+        gid: 0u32,
+        flags: 0u8,
+        data_lba: 0u32,
+    })
+    w.dirs[parent_idx].files.push(fidx)
+}
+
+/// Serialize the complete canonical ISO 9660 image into a sector-aligned `Vec<u8>`.
+pub fn Iso9660Writer.finish(mut w: Iso9660Writer) -> Vec<u8> fails { IsoError } {
+    let dir_count: u64 = w.dirs.len()
+    if dir_count > 65535u64 {
+        fail .InvalidWriterInput
+    }
+
+    // 1. Sort children of each directory lexicographically by ISO name for canonical order.
+    let di: u64 = 0u64
+    while di < dir_count {
+        sort_dir_children(mut w, di)
+        di += 1u64
+    }
+
+    // 2. Breadth-first order of directories for ECMA-119 Path Tables.
+    let bfs: Vec<u64> = Vec.with_capacity<u64>(dir_count)
+    bfs.push(0u64)
+    let head: u64 = 0u64
+    while head < bfs.len() {
+        let cur_idx: u64 = bfs[head]
+        let sub_n: u64 = w.dirs[cur_idx].subdirs.len()
+        let si: u64 = 0u64
+        while si < sub_n {
+            let child_idx: u64 = w.dirs[cur_idx].subdirs[si]
+            bfs.push(child_idx)
+            si += 1u64
+        }
+        head += 1u64
+    }
+
+    // Assign 1-based path table numbers.
+    let bi: u64 = 0u64
+    while bi < bfs.len() {
+        let idx: u64 = bfs[bi]
+        w.dirs[idx].pt_num = (bi + 1u64).to_u16()
+        bi += 1u64
+    }
+
+    // 3. Layout pass: compute exact Path Table, Directory, and File Data LBAs.
+    let vd_end_lba: u64 = if w.config.enable_joliet { 19u64 } else { 18u64 }
+
+    let pvd_pt_bytes: u64 = calc_path_table_size(w, bfs.view_of(), false)
+    let pvd_pt_sectors: u64 = div_ceil_u64(pvd_pt_bytes, SECTOR_SIZE)
+    let pvd_pt_l_lba: u64 = vd_end_lba
+    let pvd_pt_m_lba: u64 = pvd_pt_l_lba + pvd_pt_sectors
+    let cur_lba: u64 = pvd_pt_m_lba + pvd_pt_sectors
+
+    let jol_pt_bytes: u64 = 0u64
+    let jol_pt_sectors: u64 = 0u64
+    let jol_pt_l_lba: u64 = 0u64
+    let jol_pt_m_lba: u64 = 0u64
+    if w.config.enable_joliet {
+        jol_pt_bytes = calc_path_table_size(w, bfs.view_of(), true)
+        jol_pt_sectors = div_ceil_u64(jol_pt_bytes, SECTOR_SIZE)
+        jol_pt_l_lba = cur_lba
+        jol_pt_m_lba = jol_pt_l_lba + jol_pt_sectors
+        cur_lba = jol_pt_m_lba + jol_pt_sectors
+    }
+
+    // Primary directory extents
+    let pi: u64 = 0u64
+    while pi < bfs.len() {
+        let idx: u64 = bfs[pi]
+        let dsize: u64 = calc_dir_extent_size(w, idx, false)?
+        w.dirs[idx].pvd_lba = cur_lba.to_u32()
+        w.dirs[idx].pvd_size = dsize.to_u32()
+        cur_lba += dsize / SECTOR_SIZE
+        pi += 1u64
+    }
+
+    // Optional Joliet directory extents
+    if w.config.enable_joliet {
+        let ji: u64 = 0u64
+        while ji < bfs.len() {
+            let idx: u64 = bfs[ji]
+            let jsize: u64 = calc_dir_extent_size(w, idx, true)?
+            w.dirs[idx].joliet_lba = cur_lba.to_u32()
+            w.dirs[idx].joliet_size = jsize.to_u32()
+            cur_lba += jsize / SECTOR_SIZE
+            ji += 1u64
+        }
+    }
+
+    // Regular file data extents
+    let fi: u64 = 0u64
+    while fi < w.files.len() {
+        let flen: u64 = w.files[fi].data.len()
+        if flen == 0u64 {
+            w.files[fi].data_lba = 0u32
+        } else {
+            w.files[fi].data_lba = cur_lba.to_u32()
+            cur_lba += div_ceil_u64(flen, SECTOR_SIZE)
+        }
+        fi += 1u64
+    }
+
+    let total_sectors: u64 = cur_lba
+    let total_bytes: u64 = checked_mul_u64(total_sectors, SECTOR_SIZE)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+
+    // 4. Emit System Area (16 zero sectors).
+    push_zeros(mut out, SYSTEM_AREA_BYTES)
+
+    // 5. Emit Primary Volume Descriptor (sector 16).
+    emit_volume_descriptor(
+        mut out,
+        w,
+        false,
+        total_sectors.to_u32(),
+        pvd_pt_bytes.to_u32(),
+        pvd_pt_l_lba.to_u32(),
+        pvd_pt_m_lba.to_u32(),
+        w.dirs[0u64].pvd_lba,
+        w.dirs[0u64].pvd_size,
+    )
+
+    // 6. Emit optional Joliet Supplementary Volume Descriptor (sector 17).
+    if w.config.enable_joliet {
+        emit_volume_descriptor(
+            mut out,
+            w,
+            true,
+            total_sectors.to_u32(),
+            jol_pt_bytes.to_u32(),
+            jol_pt_l_lba.to_u32(),
+            jol_pt_m_lba.to_u32(),
+            w.dirs[0u64].joliet_lba,
+            w.dirs[0u64].joliet_size,
+        )
+    }
+
+    // 7. Emit Volume Descriptor Set Terminator.
+    emit_terminator_sector(mut out)
+
+    // 8. Emit Primary Type L & Type M Path Tables.
+    emit_path_table(mut out, w, bfs.view_of(), false, false)
+    emit_path_table(mut out, w, bfs.view_of(), false, true)
+
+    // 9. Emit optional Joliet Type L & Type M Path Tables.
+    if w.config.enable_joliet {
+        emit_path_table(mut out, w, bfs.view_of(), true, false)
+        emit_path_table(mut out, w, bfs.view_of(), true, true)
+    }
+
+    // 10. Emit Primary directory extents.
+    let ei: u64 = 0u64
+    while ei < bfs.len() {
+        emit_dir_extent(mut out, w, bfs[ei], false)?
+        ei += 1u64
+    }
+
+    // 11. Emit optional Joliet directory extents.
+    if w.config.enable_joliet {
+        let jei: u64 = 0u64
+        while jei < bfs.len() {
+            emit_dir_extent(mut out, w, bfs[jei], true)?
+            jei += 1u64
+        }
+    }
+
+    // 12. Emit file data sectors.
+    let dfi: u64 = 0u64
+    while dfi < w.files.len() {
+        let flen: u64 = w.files[dfi].data.len()
+        if flen > 0u64 {
+            out.push_bytes(w.files[dfi].data.view_of())
+            let rem: u64 = flen % SECTOR_SIZE
+            if rem != 0u64 {
+                push_zeros(mut out, SECTOR_SIZE - rem)
+            }
+        }
+        dfi += 1u64
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Writer Path, Sorting & Name Helpers
+// ---------------------------------------------------------------------------
+
+priv fn split_clean_path(path: str) -> Vec<str> fails { IsoError } {
+    let segs: Vec<str> = Vec.new<str>()
+    let n: u64 = path.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && path.byte(pos) == 0x2Fu8 {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let start: u64 = pos
+        while pos < n && path.byte(pos) != 0x2Fu8 {
+            pos += 1u64
+        }
+        let seg: str = path[start..pos].clone()
+        if seg == "." || seg == ".." || seg.is_empty() {
+            fail .InvalidWriterInput
+        }
+        segs.push(seg)
+    }
+    if segs.len() > MAX_PATH_DEPTH {
+        fail .PathTooDeep { depth: segs.len() }
+    }
+    segs
+}
+
+priv fn ensure_dir_chain(mut w: Iso9660Writer, segs: [str], count: u64) -> u64 fails { IsoError } {
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let name: str = segs[i].clone()
+        let found: Option<u64> = find_subdir_by_name(w, cur, name)
+        if found is .Some(existing) {
+            cur = existing
+        } else {
+            // Make sure no file with same name exists in `cur`
+            if has_file_named(w, cur, name) {
+                fail .InvalidWriterInput
+            }
+            let iso_name: str = unique_iso_name(w, cur, name, true)?
+            let new_idx: u64 = w.dirs.len()
+            w.dirs.push(WriterDir {
+                name: name,
+                iso_name: iso_name,
+                parent_idx: cur,
+                mode: POSIX_S_IFDIR | 0x1EDu32,
+                uid: 0u32,
+                gid: 0u32,
+                subdirs: Vec.new<u64>(),
+                files: Vec.new<u64>(),
+                pvd_lba: 0u32,
+                pvd_size: 0u32,
+                joliet_lba: 0u32,
+                joliet_size: 0u32,
+                pt_num: 0u16,
+            })
+            w.dirs[cur].subdirs.push(new_idx)
+            cur = new_idx
+        }
+        i += 1u64
+    }
+    cur
+}
+
+priv fn find_subdir_by_name(w: Iso9660Writer, dir_idx: u64, name: str) -> Option<u64> {
+    let n: u64 = w.dirs[dir_idx].subdirs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cidx: u64 = w.dirs[dir_idx].subdirs[i]
+        if w.dirs[cidx].name == name {
+            return .Some(cidx)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_file_named(w: Iso9660Writer, dir_idx: u64, name: str) -> bool {
+    let n: u64 = w.dirs[dir_idx].files.len()
+    let i: u64 = 0u64
+    while i < n {
+        let fidx: u64 = w.dirs[dir_idx].files[i]
+        if w.files[fidx].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_no_duplicate_child(w: Iso9660Writer, dir_idx: u64, name: str) -> () fails { IsoError } {
+    if find_subdir_by_name(w, dir_idx, name) is .Some(_) {
+        fail .InvalidWriterInput
+    }
+    if has_file_named(w, dir_idx, name) {
+        fail .InvalidWriterInput
+    }
+}
+
+priv fn sanitize_iso_name(name: str, is_dir: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    let n: u64 = name.len()
+    let max_len: u64 = if is_dir { 31u64 } else { 29u64 }
+    let lim: u64 = if n < max_len { n } else { max_len }
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = ascii_to_upper(name.byte(i))
+        let ok: bool = (b >= 0x41u8 && b <= 0x5Au8)
+            || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x5Fu8
+            || (!is_dir && b == 0x2Eu8)
+        out.push_byte(if ok { b } else { 0x5Fu8 })
+        i += 1u64
+    }
+    if out.is_empty() {
+        out.push_byte(0x5Fu8)
+    }
+    out.to_str() catch { std.Malformed => "_" }
+}
+
+priv fn has_iso_name(w: Iso9660Writer, dir_idx: u64, candidate: str) -> bool {
+    let sn: u64 = w.dirs[dir_idx].subdirs.len()
+    let i: u64 = 0u64
+    while i < sn {
+        let cidx: u64 = w.dirs[dir_idx].subdirs[i]
+        if w.dirs[cidx].iso_name == candidate {
+            return true
+        }
+        i += 1u64
+    }
+    let fn_n: u64 = w.dirs[dir_idx].files.len()
+    let j: u64 = 0u64
+    while j < fn_n {
+        let fidx: u64 = w.dirs[dir_idx].files[j]
+        if w.files[fidx].iso_name == candidate {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn unique_iso_name(w: Iso9660Writer, dir_idx: u64, name: str, is_dir: bool) -> str fails { IsoError } {
+    let base: str = sanitize_iso_name(name, is_dir)
+    if !has_iso_name(w, dir_idx, base) {
+        return base
+    }
+    let seq: u64 = 1u64
+    while seq < 1000u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let keep: u64 = if base.len() > 24u64 { 24u64 } else { base.len() }
+        b.push_str(base[0u64..keep])
+        b.push_byte(0x5Fu8)
+        b.push_u64(seq)
+        let cand: str = b.to_str() catch { std.Malformed => "_" }
+        if !has_iso_name(w, dir_idx, cand) {
+            return cand
+        }
+        seq += 1u64
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn sort_dir_children(mut w: Iso9660Writer, dir_idx: u64) {
+    // Simple insertion sort on subdirs and files by iso_name (deterministic, zero extra allocs).
+    let sn: u64 = w.dirs[dir_idx].subdirs.len()
+    let i: u64 = 1u64
+    while i < sn {
+        let key: u64 = w.dirs[dir_idx].subdirs[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u64 = w.dirs[dir_idx].subdirs[j - 1u64]
+            if str_byte_cmp(w.dirs[prev].iso_name, w.dirs[key].iso_name) > 0i32 {
+                w.dirs[dir_idx].subdirs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        w.dirs[dir_idx].subdirs[j] = key
+        i += 1u64
+    }
+
+    let fn_n: u64 = w.dirs[dir_idx].files.len()
+    let fi: u64 = 1u64
+    while fi < fn_n {
+        let key: u64 = w.dirs[dir_idx].files[fi]
+        let j: u64 = fi
+        while j > 0u64 {
+            let prev: u64 = w.dirs[dir_idx].files[j - 1u64]
+            if str_byte_cmp(w.files[prev].iso_name, w.files[key].iso_name) > 0i32 {
+                w.dirs[dir_idx].files[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        w.dirs[dir_idx].files[j] = key
+        fi += 1u64
+    }
+}
+
+priv fn str_byte_cmp(a: str, b: str) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb {
+            return -1i32
+        }
+        if ba > bb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writer Size Calculation & Emission Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn push_u16_both(mut out: std.bytes.Bytes, v: u16) {
+    out.push_u16_le(v)
+    out.push_u16_be(v)
+}
+
+priv fn push_u32_both(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+    out.push_u32_be(v)
+}
+
+priv fn push_padded_ascii(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let n: u64 = s.len()
+    let take_n: u64 = if n < width { n } else { width }
+    let i: u64 = 0u64
+    while i < take_n {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    while i < width {
+        out.push_byte(0x20u8)
+        i += 1u64
+    }
+}
+
+priv fn push_padded_utf16be(mut out: std.bytes.Bytes, s: str, byte_width: u64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_utf8_to_utf16be(s, mut tmp)
+    let raw: [u8] = tmp.view_of()
+    let lim: u64 = byte_width & (std.u64.MAX - 1u64)
+    let take_n: u64 = if raw.len() < lim { raw.len() } else { lim }
+    out.push_bytes(raw[0u64..take_n])
+    let pos: u64 = take_n
+    while pos + 2u64 <= byte_width {
+        out.push_u16_be(0x0020u16)
+        pos += 2u64
+    }
+    if pos < byte_width {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_dec_datetime(mut out: std.bytes.Bytes, dt: DecDateTime) {
+    if dt.is_unspecified {
+        out.push_str("0000000000000000")
+        out.push_byte(0u8)
+        return ()
+    }
+    push_dec_digits(mut out, dt.year.to_u64(), 4u64)
+    push_dec_digits(mut out, dt.month.to_u64(), 2u64)
+    push_dec_digits(mut out, dt.day.to_u64(), 2u64)
+    push_dec_digits(mut out, dt.hour.to_u64(), 2u64)
+    push_dec_digits(mut out, dt.minute.to_u64(), 2u64)
+    push_dec_digits(mut out, dt.second.to_u64(), 2u64)
+    push_dec_digits(mut out, dt.centisecond.to_u64(), 2u64)
+    out.push_byte(dt.tz_offset_15min.to_u8())
+}
+
+priv fn push_dec_digits(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let buf: [u8; 8] = [0x30u8; 8]
+    let rem: u64 = v
+    let i: u64 = width
+    while i > 0u64 {
+        i -= 1u64
+        buf[i] = (0x30u64 + (rem % 10u64)).to_u8()
+        rem = rem / 10u64
+    }
+    let j: u64 = 0u64
+    while j < width {
+        out.push_byte(buf[j])
+        j += 1u64
+    }
+}
+
+priv fn push_recording_time(mut out: std.bytes.Bytes, rt: RecordingDateTime) {
+    out.push_byte(rt.years_since_1900)
+    out.push_byte(rt.month)
+    out.push_byte(rt.day)
+    out.push_byte(rt.hour)
+    out.push_byte(rt.minute)
+    out.push_byte(rt.second)
+    out.push_byte(rt.tz_offset_15min.to_u8())
+}
+
+priv fn utf16be_byte_len_of_str(s: str) -> u64 {
+    let n: u64 = 0u64
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            n += 2u64
+        } else {
+            n += 4u64
+        }
+    }
+    n
+}
+
+priv fn build_rockridge_su(
+    include_sp: bool,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    ino: u32,
+    nm_opt: Option<str>,
+    symlink_opt: Option<str>,
+) -> Vec<u8> fails { IsoError } {
+    let su: std.bytes.Bytes = std.bytes.Bytes.new()
+    if include_sp {
+        // SUSP SP indicator: 'S','P', 7, 1, 0xBE, 0xEF, 0
+        su.push_byte(0x53u8)
+        su.push_byte(0x50u8)
+        su.push_byte(7u8)
+        su.push_byte(1u8)
+        su.push_byte(0xBEu8)
+        su.push_byte(0xEFu8)
+        su.push_byte(0u8)
+    }
+    // RRIP PX entry (44 bytes: 4B hdr + 5 * 8B both-endian u32)
+    su.push_byte(0x50u8)
+    su.push_byte(0x58u8)
+    su.push_byte(44u8)
+    su.push_byte(1u8)
+    push_u32_both(mut su, mode)
+    push_u32_both(mut su, nlink)
+    push_u32_both(mut su, uid)
+    push_u32_both(mut su, gid)
+    push_u32_both(mut su, ino)
+
+    if nm_opt is .Some(nm) {
+        if nm.len() > 200u64 {
+            fail .InvalidWriterInput
+        }
+        let nm_len: u64 = 5u64 + nm.len()
+        su.push_byte(0x4Eu8)
+        su.push_byte(0x4Du8)
+        su.push_byte(nm_len.to_u8())
+        su.push_byte(1u8)
+        su.push_byte(0u8)
+        su.push_str(nm)
+    }
+
+    if symlink_opt is .Some(target) {
+        let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = target.len()
+        let pos: u64 = 0u64
+        if n > 0u64 && target.byte(0u64) == 0x2Fu8 {
+            comp.push_byte(SL_COMP_ROOT)
+            comp.push_byte(0u8)
+            while pos < n && target.byte(pos) == 0x2Fu8 {
+                pos += 1u64
+            }
+        }
+        while pos < n {
+            let start: u64 = pos
+            while pos < n && target.byte(pos) != 0x2Fu8 {
+                pos += 1u64
+            }
+            let seg: str = target[start..pos].clone()
+            if seg == "." {
+                comp.push_byte(SL_COMP_CURRENT)
+                comp.push_byte(0u8)
+            } else if seg == ".." {
+                comp.push_byte(SL_COMP_PARENT)
+                comp.push_byte(0u8)
+            } else {
+                if seg.len() > 160u64 {
+                    fail .InvalidWriterInput
+                }
+                comp.push_byte(0u8)
+                comp.push_byte(seg.len().to_u8())
+                comp.push_str(seg)
+            }
+            while pos < n && target.byte(pos) == 0x2Fu8 {
+                pos += 1u64
+            }
+        }
+        let sl_len: u64 = 5u64 + comp.len()
+        if sl_len > 200u64 {
+            fail .InvalidWriterInput
+        }
+        su.push_byte(0x53u8)
+        su.push_byte(0x4Cu8)
+        su.push_byte(sl_len.to_u8())
+        su.push_byte(1u8)
+        su.push_byte(0u8)
+        su.push_bytes(comp.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move su)
+}
+
+priv fn calc_dir_record_len(id_len: u64, su_len: u64) -> u64 fails { IsoError } {
+    let pad: u64 = if (id_len & 1u64) == 0u64 { 1u64 } else { 0u64 }
+    let raw: u64 = 33u64 + id_len + pad + su_len
+    let even: u64 = raw + (raw & 1u64)
+    if even > 254u64 {
+        fail .InvalidWriterInput
+    }
+    even
+}
+
+priv fn advance_sector_pack(pos: u64, rec_len: u64) -> u64 {
+    let in_sec: u64 = pos % SECTOR_SIZE
+    let rem: u64 = SECTOR_SIZE - in_sec
+    if rec_len > rem {
+        pos + rem + rec_len
+    } else {
+        pos + rec_len
+    }
+}
+
+priv fn calc_path_table_size(w: Iso9660Writer, bfs: [u64], joliet: bool) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bfs.len() {
+        let idx: u64 = bfs[i]
+        let id_len: u64 = if idx == 0u64 {
+            1u64
+        } else if joliet {
+            utf16be_byte_len_of_str(w.dirs[idx].name)
+        } else {
+            w.dirs[idx].iso_name.len()
+        }
+        let pad: u64 = id_len & 1u64
+        total += 8u64 + id_len + pad
+        i += 1u64
+    }
+    total
+}
+
+priv fn calc_dir_extent_size(w: Iso9660Writer, dir_idx: u64, joliet: bool) -> u64 fails { IsoError } {
+    let rr: bool = !joliet && w.config.enable_rock_ridge
+    let pos: u64 = 0u64
+
+    // `.` entry
+    let dot_su_len: u64 = if rr {
+        let su: Vec<u8> = build_rockridge_su(
+            dir_idx == 0u64,
+            w.dirs[dir_idx].mode,
+            2u32 + w.dirs[dir_idx].subdirs.len().to_u32(),
+            w.dirs[dir_idx].uid,
+            w.dirs[dir_idx].gid,
+            (dir_idx + 1u64).to_u32(),
+            .None,
+            .None,
+        )?
+        su.len()
+    } else {
+        0u64
+    }
+    pos = advance_sector_pack(pos, calc_dir_record_len(1u64, dot_su_len)?)
+
+    // `..` entry
+    let parent_idx: u64 = w.dirs[dir_idx].parent_idx
+    let dotdot_su_len: u64 = if rr {
+        let su: Vec<u8> = build_rockridge_su(
+            false,
+            w.dirs[parent_idx].mode,
+            2u32 + w.dirs[parent_idx].subdirs.len().to_u32(),
+            w.dirs[parent_idx].uid,
+            w.dirs[parent_idx].gid,
+            (parent_idx + 1u64).to_u32(),
+            .None,
+            .None,
+        )?
+        su.len()
+    } else {
+        0u64
+    }
+    pos = advance_sector_pack(pos, calc_dir_record_len(1u64, dotdot_su_len)?)
+
+    // Subdirectories
+    let sn: u64 = w.dirs[dir_idx].subdirs.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let cidx: u64 = w.dirs[dir_idx].subdirs[si]
+        let id_len: u64 = if joliet {
+            utf16be_byte_len_of_str(w.dirs[cidx].name)
+        } else {
+            w.dirs[cidx].iso_name.len()
+        }
+        let su_len: u64 = if rr {
+            let su: Vec<u8> = build_rockridge_su(
+                false,
+                w.dirs[cidx].mode,
+                2u32 + w.dirs[cidx].subdirs.len().to_u32(),
+                w.dirs[cidx].uid,
+                w.dirs[cidx].gid,
+                (cidx + 1u64).to_u32(),
+                .Some(w.dirs[cidx].name.clone()),
+                .None,
+            )?
+            su.len()
+        } else {
+            0u64
+        }
+        pos = advance_sector_pack(pos, calc_dir_record_len(id_len, su_len)?)
+        si += 1u64
+    }
+
+    // Files & symlinks
+    let fn_n: u64 = w.dirs[dir_idx].files.len()
+    let fi: u64 = 0u64
+    while fi < fn_n {
+        let fidx: u64 = w.dirs[dir_idx].files[fi]
+        let id_len: u64 = if joliet {
+            // UTF-16BE name + ";1" (4 bytes)
+            utf16be_byte_len_of_str(w.files[fidx].name) + 4u64
+        } else {
+            // ISO name + ";1" (2 bytes)
+            w.files[fidx].iso_name.len() + 2u64
+        }
+        let su_len: u64 = if rr {
+            let sl_opt: Option<str> = if w.files[fidx].is_symlink {
+                .Some(w.files[fidx].symlink_target.clone())
+            } else {
+                .None
+            }
+            let su: Vec<u8> = build_rockridge_su(
+                false,
+                w.files[fidx].mode,
+                1u32,
+                w.files[fidx].uid,
+                w.files[fidx].gid,
+                (w.dirs.len() + fidx + 1u64).to_u32(),
+                .Some(w.files[fidx].name.clone()),
+                sl_opt,
+            )?
+            su.len()
+        } else {
+            0u64
+        }
+        pos = advance_sector_pack(pos, calc_dir_record_len(id_len, su_len)?)
+        fi += 1u64
+    }
+
+    let sectors: u64 = div_ceil_u64(if pos == 0u64 { 1u64 } else { pos }, SECTOR_SIZE)
+    sectors * SECTOR_SIZE
+}
+
+priv fn emit_dir_record(
+    mut out: std.bytes.Bytes,
+    lba: u32,
+    data_len: u32,
+    rt: RecordingDateTime,
+    flags: u8,
+    id_bytes: [u8],
+    su_bytes: [u8],
+) -> () fails { IsoError } {
+    let rec_len: u64 = calc_dir_record_len(id_bytes.len(), su_bytes.len())?
+    let pad: u64 = if (id_bytes.len() & 1u64) == 0u64 { 1u64 } else { 0u64 }
+    let written: u64 = 33u64 + id_bytes.len() + pad + su_bytes.len()
+
+    out.push_byte(rec_len.to_u8())
+    out.push_byte(0u8)
+    push_u32_both(mut out, lba)
+    push_u32_both(mut out, data_len)
+    push_recording_time(mut out, rt)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_u16_both(mut out, 1u16)
+    out.push_byte(id_bytes.len().to_u8())
+    out.push_bytes(id_bytes)
+    if pad == 1u64 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(su_bytes)
+    if written < rec_len {
+        push_zeros(mut out, rec_len - written)
+    }
+}
+
+priv fn emit_volume_descriptor(
+    mut out: std.bytes.Bytes,
+    w: Iso9660Writer,
+    joliet: bool,
+    vol_space_size: u32,
+    pt_size: u32,
+    pt_l_lba: u32,
+    pt_m_lba: u32,
+    root_lba: u32,
+    root_size: u32,
+) {
+    let start_len: u64 = out.len()
+    out.push_byte(if joliet { VD_TYPE_SUPPLEMENTARY } else { VD_TYPE_PRIMARY })
+    out.push_str("CD001")
+    out.push_byte(VD_VERSION)
+    out.push_byte(0u8)
+
+    if joliet {
+        push_padded_utf16be(mut out, w.config.system_id, 32u64)
+        push_padded_utf16be(mut out, w.config.volume_id, 32u64)
+    } else {
+        push_padded_ascii(mut out, w.config.system_id, 32u64)
+        push_padded_ascii(mut out, w.config.volume_id, 32u64)
+    }
+
+    push_zeros(mut out, 8u64)
+    push_u32_both(mut out, vol_space_size)
+
+    if joliet {
+        // Joliet UCS-2 Level 3 escape sequence: 0x25, 0x2F, 0x45 ("%/E") + 29 zero bytes
+        out.push_byte(0x25u8)
+        out.push_byte(0x2Fu8)
+        out.push_byte(0x45u8)
+        push_zeros(mut out, 29u64)
+    } else {
+        push_zeros(mut out, 32u64)
+    }
+
+    push_u16_both(mut out, 1u16)
+    push_u16_both(mut out, 1u16)
+    push_u16_both(mut out, 2048u16)
+    push_u32_both(mut out, pt_size)
+    out.push_u32_le(pt_l_lba)
+    out.push_u32_le(0u32)
+    out.push_u32_be(pt_m_lba)
+    out.push_u32_be(0u32)
+
+    // 34-byte Root Directory Record at offset 156..190
+    out.push_byte(34u8)
+    out.push_byte(0u8)
+    push_u32_both(mut out, root_lba)
+    push_u32_both(mut out, root_size)
+    push_recording_time(mut out, w.config.recording_time)
+    out.push_byte(FLAG_DIRECTORY)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_u16_both(mut out, 1u16)
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+
+    if joliet {
+        push_padded_utf16be(mut out, w.config.volume_set_id, 128u64)
+        push_padded_utf16be(mut out, w.config.publisher_id, 128u64)
+        push_padded_utf16be(mut out, w.config.preparer_id, 128u64)
+        push_padded_utf16be(mut out, w.config.application_id, 128u64)
+        push_padded_utf16be(mut out, w.config.copyright_file_id, 37u64)
+        push_padded_utf16be(mut out, w.config.abstract_file_id, 37u64)
+        push_padded_utf16be(mut out, w.config.bibliographic_file_id, 37u64)
+    } else {
+        push_padded_ascii(mut out, w.config.volume_set_id, 128u64)
+        push_padded_ascii(mut out, w.config.publisher_id, 128u64)
+        push_padded_ascii(mut out, w.config.preparer_id, 128u64)
+        push_padded_ascii(mut out, w.config.application_id, 128u64)
+        push_padded_ascii(mut out, w.config.copyright_file_id, 37u64)
+        push_padded_ascii(mut out, w.config.abstract_file_id, 37u64)
+        push_padded_ascii(mut out, w.config.bibliographic_file_id, 37u64)
+    }
+
+    // 4 × 17-byte ASCII decimal timestamps (offsets 813..881)
+    push_dec_datetime(mut out, w.config.creation_time)
+    push_dec_datetime(mut out, w.config.modification_time)
+    push_dec_datetime(mut out, DecDateTime.unspecified())
+    push_dec_datetime(mut out, DecDateTime.unspecified())
+
+    // File Structure Version (offset 881) + Reserved (offset 882) + remainder to 2048 bytes
+    out.push_byte(1u8)
+    out.push_byte(0u8)
+    let written: u64 = out.len() - start_len
+    if written < SECTOR_SIZE {
+        push_zeros(mut out, SECTOR_SIZE - written)
+    }
+}
+
+priv fn emit_terminator_sector(mut out: std.bytes.Bytes) {
+    out.push_byte(VD_TYPE_TERMINATOR)
+    out.push_str("CD001")
+    out.push_byte(VD_VERSION)
+    push_zeros(mut out, SECTOR_SIZE - 7u64)
+}
+
+priv fn emit_path_table(
+    mut out: std.bytes.Bytes,
+    w: Iso9660Writer,
+    bfs: [u64],
+    joliet: bool,
+    big_endian: bool,
+) {
+    let start_len: u64 = out.len()
+    let i: u64 = 0u64
+    while i < bfs.len() {
+        let idx: u64 = bfs[i]
+        let lba: u32 = if joliet { w.dirs[idx].joliet_lba } else { w.dirs[idx].pvd_lba }
+        let parent_num: u16 = w.dirs[w.dirs[idx].parent_idx].pt_num
+        let id_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if idx == 0u64 {
+            id_buf.push_byte(0u8)
+        } else if joliet {
+            encode_utf8_to_utf16be(w.dirs[idx].name, mut id_buf)
+        } else {
+            id_buf.push_str(w.dirs[idx].iso_name)
+        }
+        let id_len: u64 = id_buf.len()
+        out.push_byte(id_len.to_u8())
+        out.push_byte(0u8)
+        if big_endian {
+            out.push_u32_be(lba)
+            out.push_u16_be(parent_num)
+        } else {
+            out.push_u32_le(lba)
+            out.push_u16_le(parent_num)
+        }
+        out.push_bytes(id_buf.view_of())
+        if (id_len & 1u64) != 0u64 {
+            out.push_byte(0u8)
+        }
+        i += 1u64
+    }
+    let written: u64 = out.len() - start_len
+    let rem: u64 = written % SECTOR_SIZE
+    if rem != 0u64 {
+        push_zeros(mut out, SECTOR_SIZE - rem)
+    } else if written == 0u64 {
+        push_zeros(mut out, SECTOR_SIZE)
+    }
+}
+
+priv fn pad_sector_if_needed(mut out: std.bytes.Bytes, start_len: u64, next_rec_len: u64) {
+    let cur_rel: u64 = out.len() - start_len
+    let in_sec: u64 = cur_rel % SECTOR_SIZE
+    let rem: u64 = SECTOR_SIZE - in_sec
+    if next_rec_len > rem {
+        push_zeros(mut out, rem)
+    }
+}
+
+priv fn emit_dir_extent(
+    mut out: std.bytes.Bytes,
+    w: Iso9660Writer,
+    dir_idx: u64,
+    joliet: bool,
+) -> () fails { IsoError } {
+    let start_len: u64 = out.len()
+    let rr: bool = !joliet && w.config.enable_rock_ridge
+    let self_lba: u32 = if joliet { w.dirs[dir_idx].joliet_lba } else { w.dirs[dir_idx].pvd_lba }
+    let self_size: u32 = if joliet { w.dirs[dir_idx].joliet_size } else { w.dirs[dir_idx].pvd_size }
+    let parent_idx: u64 = w.dirs[dir_idx].parent_idx
+    let parent_lba: u32 = if joliet { w.dirs[parent_idx].joliet_lba } else { w.dirs[parent_idx].pvd_lba }
+    let parent_size: u32 = if joliet { w.dirs[parent_idx].joliet_size } else { w.dirs[parent_idx].pvd_size }
+
+    // `.` record (`0x00`)
+    let dot_id: [u8; 1] = [0x00u8]
+    let dot_su: Vec<u8> = if rr {
+        build_rockridge_su(
+            dir_idx == 0u64,
+            w.dirs[dir_idx].mode,
+            2u32 + w.dirs[dir_idx].subdirs.len().to_u32(),
+            w.dirs[dir_idx].uid,
+            w.dirs[dir_idx].gid,
+            (dir_idx + 1u64).to_u32(),
+            .None,
+            .None,
+        )?
+    } else {
+        Vec.new<u8>()
+    }
+    let dot_len: u64 = calc_dir_record_len(1u64, dot_su.len())?
+    pad_sector_if_needed(mut out, start_len, dot_len)
+    emit_dir_record(mut out, self_lba, self_size, w.config.recording_time, FLAG_DIRECTORY, dot_id, dot_su.view_of())?
+
+    // `..` record (`0x01`)
+    let dotdot_id: [u8; 1] = [0x01u8]
+    let dotdot_su: Vec<u8> = if rr {
+        build_rockridge_su(
+            false,
+            w.dirs[parent_idx].mode,
+            2u32 + w.dirs[parent_idx].subdirs.len().to_u32(),
+            w.dirs[parent_idx].uid,
+            w.dirs[parent_idx].gid,
+            (parent_idx + 1u64).to_u32(),
+            .None,
+            .None,
+        )?
+    } else {
+        Vec.new<u8>()
+    }
+    let dotdot_len: u64 = calc_dir_record_len(1u64, dotdot_su.len())?
+    pad_sector_if_needed(mut out, start_len, dotdot_len)
+    emit_dir_record(mut out, parent_lba, parent_size, w.config.recording_time, FLAG_DIRECTORY, dotdot_id, dotdot_su.view_of())?
+
+    // Subdirectories
+    let sn: u64 = w.dirs[dir_idx].subdirs.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let cidx: u64 = w.dirs[dir_idx].subdirs[si]
+        let cid_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if joliet {
+            encode_utf8_to_utf16be(w.dirs[cidx].name, mut cid_buf)
+        } else {
+            cid_buf.push_str(w.dirs[cidx].iso_name)
+        }
+        let csu: Vec<u8> = if rr {
+            build_rockridge_su(
+                false,
+                w.dirs[cidx].mode,
+                2u32 + w.dirs[cidx].subdirs.len().to_u32(),
+                w.dirs[cidx].uid,
+                w.dirs[cidx].gid,
+                (cidx + 1u64).to_u32(),
+                .Some(w.dirs[cidx].name.clone()),
+                .None,
+            )?
+        } else {
+            Vec.new<u8>()
+        }
+        let clen: u64 = calc_dir_record_len(cid_buf.len(), csu.len())?
+        pad_sector_if_needed(mut out, start_len, clen)
+        let clba: u32 = if joliet { w.dirs[cidx].joliet_lba } else { w.dirs[cidx].pvd_lba }
+        let csz: u32 = if joliet { w.dirs[cidx].joliet_size } else { w.dirs[cidx].pvd_size }
+        emit_dir_record(mut out, clba, csz, w.config.recording_time, FLAG_DIRECTORY, cid_buf.view_of(), csu.view_of())?
+        si += 1u64
+    }
+
+    // Files & symlinks
+    let fn_n: u64 = w.dirs[dir_idx].files.len()
+    let fi: u64 = 0u64
+    while fi < fn_n {
+        let fidx: u64 = w.dirs[dir_idx].files[fi]
+        let fid_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if joliet {
+            encode_utf8_to_utf16be(w.files[fidx].name, mut fid_buf)
+            encode_utf8_to_utf16be(";1", mut fid_buf)
+        } else {
+            fid_buf.push_str(w.files[fidx].iso_name)
+            fid_buf.push_str(";1")
+        }
+        let fsu: Vec<u8> = if rr {
+            let sl_opt: Option<str> = if w.files[fidx].is_symlink {
+                .Some(w.files[fidx].symlink_target.clone())
+            } else {
+                .None
+            }
+            build_rockridge_su(
+                false,
+                w.files[fidx].mode,
+                1u32,
+                w.files[fidx].uid,
+                w.files[fidx].gid,
+                (w.dirs.len() + fidx + 1u64).to_u32(),
+                .Some(w.files[fidx].name.clone()),
+                sl_opt,
+            )?
+        } else {
+            Vec.new<u8>()
+        }
+        let flen_rec: u64 = calc_dir_record_len(fid_buf.len(), fsu.len())?
+        pad_sector_if_needed(mut out, start_len, flen_rec)
+        emit_dir_record(
+            mut out,
+            w.files[fidx].data_lba,
+            w.files[fidx].data.len().to_u32(),
+            w.config.recording_time,
+            w.files[fidx].flags,
+            fid_buf.view_of(),
+            fsu.view_of(),
+        )?
+        fi += 1u64
+    }
+
+    let written: u64 = out.len() - start_len
+    let rem: u64 = written % SECTOR_SIZE
+    if rem != 0u64 {
+        push_zeros(mut out, SECTOR_SIZE - rem)
+    } else if written == 0u64 {
+        push_zeros(mut out, SECTOR_SIZE)
+    }
+}

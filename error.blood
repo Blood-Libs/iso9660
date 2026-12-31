@@ -1,0 +1,386 @@
+/// Zero-allocation error taxonomy (`IsoError`), ISO 9660 / ECMA-119 protocol constants,
+/// checked arithmetic, both-endian integer decoders, ASCII/slice utilities, and zero-alloc
+/// UTF-16BE (Joliet UCS-2) <-> UTF-8 transcoding helpers.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so `@budget(max_heap_allocs: 0)`
+/// readers stay completely heap-free on both success and error paths.
+namespace iso9660
+
+/// Standard ISO 9660 logical sector size (2,048 bytes).
+pub const SECTOR_SIZE: u64 = 2048u64
+
+/// Number of reserved System Area sectors preceding the Volume Descriptor Set (16).
+pub const SYSTEM_AREA_SECTORS: u64 = 16u64
+
+/// Byte offset where Volume Descriptors begin (`16 * 2048 = 32,768`).
+pub const SYSTEM_AREA_BYTES: u64 = 32768u64
+
+/// 5-byte ECMA-119 Standard Identifier `"CD001"`.
+pub const VD_STANDARD_ID: [u8; 5] = [0x43u8, 0x44u8, 0x30u8, 0x30u8, 0x31u8]
+
+/// Standard ECMA-119 Volume Descriptor version (`1`).
+pub const VD_VERSION: u8 = 1u8
+
+/// Maximum number of volume descriptor sectors scanned before aborting as missing terminator.
+pub const MAX_VD_SECTORS: u64 = 256u64
+
+/// Maximum Rock Ridge / SUSP `CE` continuation hops permitted per directory record.
+pub const MAX_SUSP_CONTINUATIONS: u64 = 16u64
+
+/// Maximum directory nesting depth permitted during path resolution.
+pub const MAX_PATH_DEPTH: u64 = 64u64
+
+/// Maximum consecutive extents permitted for a single multi-extent file.
+pub const MAX_MULTI_EXTENTS: u64 = 1024u64
+
+/// Minimum valid byte length of an ECMA-119 Directory Record (`33` fixed bytes + `1` byte ID).
+pub const MIN_DIR_RECORD_LEN: u64 = 34u64
+
+/// All recoverable parsing, validation, traversal, and writing errors for ISO 9660 images.
+@derive(Copy, Eq, Show)
+pub enum IsoError {
+    /// Input image or section ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked unsigned arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+    /// Volume descriptor at `lba` lacked the `"CD001"` standard identifier.
+    InvalidMagic { pub lba: u64 }
+    /// Volume descriptor at `lba` declared an unsupported descriptor version (expected `1`).
+    InvalidDescriptorVersion { pub lba: u64, pub version: u8 }
+    /// Volume Descriptor Set contained no Primary Volume Descriptor (type `1`).
+    MissingPrimaryVolumeDescriptor
+    /// Volume Descriptor Set ended or hit the safety cap without a Set Terminator (type `255`).
+    MissingTerminator
+    /// Logical block size in the Primary Volume Descriptor was not `2048` (or zero).
+    UnsupportedBlockSize { pub block_size: u16 }
+    /// Strict both-endian 16-bit check detected `lsb != msb`.
+    BothEndianMismatch16 { pub lsb: u16, pub msb: u16 }
+    /// Strict both-endian 32-bit check detected `lsb != msb`.
+    BothEndianMismatch32 { pub lsb: u32, pub msb: u32 }
+    /// Directory record length was `< 34` or crossed the enclosing sector/buffer boundary.
+    InvalidDirRecordLength { pub length: u8, pub offset: u64 }
+    /// Directory record file identifier length was `0` or exceeded `record_len - 33`.
+    InvalidIdentifierLength { pub id_len: u8, pub record_len: u8 }
+    /// Strict ASCII or binary date/time field contained invalid digits or out-of-range values.
+    InvalidDateTime
+    /// Extent `(lba, length)` extended past the end of the image slice.
+    ExtentOutOfBounds { pub lba: u64, pub length: u64, pub image_len: u64 }
+    /// Path Table entry was truncated or malformed.
+    InvalidPathTable { pub offset: u64 }
+    /// SUSP / Rock Ridge system-use entry header or payload was malformed.
+    InvalidSuspEntry { pub offset: u64 }
+    /// SUSP `CE` continuation chain exceeded `MAX_SUSP_CONTINUATIONS` (loop protection).
+    SuspContinuationLoop { pub depth: u64 }
+    /// Directory traversal or path resolution exceeded `MAX_PATH_DEPTH`.
+    PathTooDeep { pub depth: u64 }
+    /// Operation expected a directory record with `FLAG_DIRECTORY` set.
+    NotADirectory
+    /// Operation expected a regular file record (without `FLAG_DIRECTORY`).
+    NotAFile
+    /// Caller-provided zero-alloc output buffer was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Joliet UTF-16BE identifier had odd byte length or an unpaired surrogate code unit.
+    InvalidUtf16
+    /// Multi-extent file exceeded `MAX_MULTI_EXTENTS` or terminated without a final extent.
+    MultiExtentInvalid { pub count: u64 }
+    /// `Iso9660Writer` received an invalid path, duplicate entry, or oversized identifier.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Endian Decoders
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { IsoError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { IsoError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Ceiling division `ceil(n / d)` for positive `d`, overflow-safe for all `u64`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+/// Decode an ECMA-119 both-endian 16-bit integer (`u16_le` followed by `u16_be`, 4 bytes).
+/// When `strict` is `true`, verifies `lsb == msb`.
+@inline(always)
+pub fn read_u16_lsb_msb(data: [u8], off: u64, strict: bool) -> u16 fails { IsoError } {
+    let end: u64 = checked_add_u64(off, 4u64)?
+    if end > data.len() {
+        fail .Truncated { needed: end, available: data.len() }
+    }
+    let lsb: u16 = std.bytes.load_u16_le(data, off)
+    if strict {
+        let msb: u16 = std.bytes.load_u16_be(data, off + 2u64)
+        if lsb != msb {
+            fail .BothEndianMismatch16 { lsb: lsb, msb: msb }
+        }
+    }
+    lsb
+}
+
+/// Decode an ECMA-119 both-endian 32-bit integer (`u32_le` followed by `u32_be`, 8 bytes).
+/// When `strict` is `true`, verifies `lsb == msb`.
+@inline(always)
+pub fn read_u32_lsb_msb(data: [u8], off: u64, strict: bool) -> u32 fails { IsoError } {
+    let end: u64 = checked_add_u64(off, 8u64)?
+    if end > data.len() {
+        fail .Truncated { needed: end, available: data.len() }
+    }
+    let lsb: u32 = std.bytes.load_u32_le(data, off)
+    if strict {
+        let msb: u32 = std.bytes.load_u32_be(data, off + 4u64)
+        if lsb != msb {
+            fail .BothEndianMismatch32 { lsb: lsb, msb: msb }
+        }
+    }
+    lsb
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice & ASCII Utilities
+// ---------------------------------------------------------------------------
+
+/// Lowercase one ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
+@inline(always)
+pub fn ascii_to_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Uppercase one ASCII byte (`'a'..'z'` -> `'A'..'Z'`).
+@inline(always)
+pub fn ascii_to_upper(b: u8) -> u8 {
+    if b >= 0x61u8 && b <= 0x7Au8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive byte slice equality.
+@inline(always)
+pub fn slice_eq_ascii_ignore_case(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_to_lower(a[i]) != ascii_to_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Lexicographical byte-order comparison (`-1`, `0`, or `1`).
+@inline(always)
+pub fn slice_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Trim trailing ASCII space (`0x20`) and NUL (`0x00`) padding from an ISO 9660 fixed string field.
+@inline(always)
+pub fn trim_right_spaces(b: [u8]) -> [u8] {
+    let end: u64 = b.len()
+    while end > 0u64 {
+        let c: u8 = b[end - 1u64]
+        if c == 0x20u8 || c == 0x00u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    b[0u64..end]
+}
+
+/// Trim trailing ASCII space (`0x20`) only (matches `str::trim_end` on space-padded PVD fields).
+@inline(always)
+pub fn trim_end_ascii_whitespace(b: [u8]) -> [u8] {
+    let end: u64 = b.len()
+    while end > 0u64 {
+        let c: u8 = b[end - 1u64]
+        if c == 0x20u8 || c == 0x09u8 || c == 0x0Au8 || c == 0x0Du8 || c == 0x0Cu8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    b[0u64..end]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc UTF-16BE (Joliet UCS-2) <-> UTF-8 Transcoding
+// ---------------------------------------------------------------------------
+
+/// Compute the UTF-8 byte length required to decode big-endian UTF-16/UCS-2 bytes `src`.
+pub fn utf16be_utf8_len(src: [u8]) -> u64 fails { IsoError } {
+    let n: u64 = src.len()
+    if (n & 1u64) != 0u64 {
+        fail .InvalidUtf16
+    }
+    let pos: u64 = 0u64
+    let out_len: u64 = 0u64
+    while pos < n {
+        let u1: u16 = std.bytes.load_u16_be(src, pos)
+        pos += 2u64
+        if u1 >= 0xD800u16 && u1 <= 0xDBFFu16 {
+            if pos >= n {
+                fail .InvalidUtf16
+            }
+            let u2: u16 = std.bytes.load_u16_be(src, pos)
+            if u2 < 0xDC00u16 || u2 > 0xDFFFu16 {
+                fail .InvalidUtf16
+            }
+            pos += 2u64
+            out_len += 4u64
+        } else if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+            fail .InvalidUtf16
+        } else if u1 < 0x0080u16 {
+            out_len += 1u64
+        } else if u1 < 0x0800u16 {
+            out_len += 2u64
+        } else {
+            out_len += 3u64
+        }
+    }
+    out_len
+}
+
+/// Decode big-endian UTF-16/UCS-2 bytes `src` directly into caller buffer `out` as UTF-8
+/// with **0 heap allocations**. Returns the number of UTF-8 bytes written.
+pub fn utf16be_to_utf8_into(src: [u8], mut out: [u8]) -> u64 fails { IsoError } {
+    let n: u64 = src.len()
+    if (n & 1u64) != 0u64 {
+        fail .InvalidUtf16
+    }
+    let pos: u64 = 0u64
+    let w: u64 = 0u64
+    let cap: u64 = out.len()
+    while pos < n {
+        let u1: u16 = std.bytes.load_u16_be(src, pos)
+        pos += 2u64
+        let cp: u32 = if u1 >= 0xD800u16 && u1 <= 0xDBFFu16 {
+            if pos >= n {
+                fail .InvalidUtf16
+            }
+            let u2: u16 = std.bytes.load_u16_be(src, pos)
+            if u2 < 0xDC00u16 || u2 > 0xDFFFu16 {
+                fail .InvalidUtf16
+            }
+            pos += 2u64
+            0x10000u32 + (((u1 - 0xD800u16).to_u32() << 10u32) | (u2 - 0xDC00u16).to_u32())
+        } else if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+            fail .InvalidUtf16
+        } else {
+            u1.to_u32()
+        }
+
+        if cp < 0x80u32 {
+            if w + 1u64 > cap {
+                fail .BufferTooSmall { needed: w + 1u64, available: cap }
+            }
+            out[w] = cp.to_u8()
+            w += 1u64
+        } else if cp < 0x800u32 {
+            if w + 2u64 > cap {
+                fail .BufferTooSmall { needed: w + 2u64, available: cap }
+            }
+            out[w] = (0xC0u32 | (cp >> 6u32)).to_u8()
+            out[w + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            w += 2u64
+        } else if cp < 0x10000u32 {
+            if w + 3u64 > cap {
+                fail .BufferTooSmall { needed: w + 3u64, available: cap }
+            }
+            out[w] = (0xE0u32 | (cp >> 12u32)).to_u8()
+            out[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            out[w + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            w += 3u64
+        } else {
+            if w + 4u64 > cap {
+                fail .BufferTooSmall { needed: w + 4u64, available: cap }
+            }
+            out[w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            out[w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+            w += 4u64
+        }
+    }
+    w
+}
+
+/// Encode UTF-8 string `s` as big-endian UTF-16 code units into `out` (used by Joliet writer).
+pub fn encode_utf8_to_utf16be(s: str, mut out: std.bytes.Bytes) {
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push_u16_be(cp.to_u16())
+        } else {
+            let adj: u32 = cp - 0x10000u32
+            let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push_u16_be(hi)
+            out.push_u16_be(lo)
+        }
+    }
+}
