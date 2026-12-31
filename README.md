@@ -1,7 +1,7 @@
 # `iso9660` — Pure Blood Zero-Alloc ISO 9660 / ECMA-119 + Joliet + Rock Ridge Codec
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/iso9660@v0.1.0 --name iso9660` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/iso9660@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, zero-allocation optical disc filesystem image codec for **ISO 9660 / ECMA-119**,
@@ -172,6 +172,27 @@ let iso_image: Vec<u8> = w.finish()?
 - **Writer inline System Use limit:** `Iso9660Writer` emits Rock Ridge `SP`/`PX`/`NM`/`SL` inline
   within the 254-byte directory record limit (covering POSIX names up to ~150 bytes); the reader
   supports arbitrary multi-hop `CE` continuations up to `MAX_SUSP_CONTINUATIONS = 16`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `iso9660` 0.1.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`2245668852548856993`), ABBA interleaving, and `5×` liveness gates. Full harness and all 189 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 187-iso9660 Benchmark Workload (ISO 9660 / ECMA-119 Optical Disc Filesystem Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.148 ms/call | 0.152 ms/call | **Blood 1.03× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1908 KiB | 2160 KiB | -12% |
+| **Native ELF binary** (stripped release) | 153.3 KiB | 314.3 KiB | -51% |
+| **Release build time** (cold) | 1.6s | 5.0s | 3.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.148 ms/call | 0.156 ms/call | **Blood 1.05× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 14.1 KiB / **5.9 KiB** | 42.8 KiB / 18.0 KiB | -67% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 10.1 KiB / **5.4 KiB** | 43.3 KiB / 19.2 KiB | -72% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0` (0.91s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.03× faster natively** (`0.148 ms` vs `0.152 ms`) and **Blood is 1.05× faster in WASM32** (-72% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -12% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
