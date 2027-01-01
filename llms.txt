@@ -1,0 +1,26 @@
+# iso9660 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc ISO 9660 / ECMA-119 + Joliet (L1-L3 UTF-16BE) + Rock Ridge (SUSP/RRIP) optical filesystem image codec: multi-extent, Path Tables L/M & Iso9660Writer
+
+- Version: v0.1.0
+- Package name: iso9660
+- Install: `blood pkg add github:Blood-Libs/iso9660@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/iso9660
+- Docs: https://blood-libs.github.io/iso9660/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.148 ms vs Rust 0.152 ms (1.03x Rust/Blood)
+- WASM32: Blood 0.148 ms vs Rust 0.156 ms
+- Native ELF: Blood 153.3 KiB vs Rust 314.3 KiB (-51%)
+- Peak RSS: Blood 1908 KiB vs Rust 2160 KiB (-12%)
+
+## Modules (5 source files, 6742 LOC, 21 pub fn)
+- `dir.blood` (742 LOC, 1 pub fn, 16 pub types)
+- `error.blood` (386 LOC, 15 pub fn, 11 pub types)
+- `rockridge.blood` (636 LOC, 4 pub fn, 42 pub types)
+- `volume.blood` (1402 LOC, 1 pub fn, 16 pub types)
+- `writer.blood` (1302 LOC, 0 pub fn, 2 pub types)
