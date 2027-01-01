@@ -1,8 +1,18 @@
 # `iso9660` — Pure Blood Zero-Alloc ISO 9660 / ECMA-119 + Joliet + Rock Ridge Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/iso9660@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/iso9660/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/iso9660/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/iso9660@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/iso9660/](https://blood-libs.github.io/iso9660/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.148 ms | 0.152 ms | **Blood 1.03× faster** |
+| WASM32 `Oz` gz | 5.4 KiB | 19.2 KiB | -72% |
+| Native ELF / RSS | 153.3 KiB / 1908 KiB | 314.3 KiB / 2160 KiB | -51% ELF |
+| LLVM Tests | 28/28 passed (0.91s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation optical disc filesystem image codec for **ISO 9660 / ECMA-119**,
 **Microsoft Joliet (UCS-2 / UTF-16BE)**, and **IEEE P1281/P1282 Rock Ridge (SUSP/RRIP)** written
